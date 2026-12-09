@@ -1,7 +1,21 @@
 # Gate Incident Histories — why each gate exists
 
-Moved out of SKILL.md (token economy: the rules stay in the skill; the
-incident histories load on demand). Each anchor is referenced from its gate.
+Moved out of SKILL.md 2026-08-14 (token-economy: the rules stay in the skill;
+the war stories load on demand). Each anchor is referenced from its gate.
+
+## mode-provenance
+Lite mode added 2026-07-03 after measuring the review agent on a production
+app: two runs, zero product bugs found (~70k tokens each); every real bug that
+day was caught by parity tests, TDD, or lint. The reviewer's value concentrates
+in judgment-heavy, outward-facing work — exactly where the guardrail keeps it
+mandatory.
+
+## target-check
+Incident 2026-08-09: an evaluations routing bug was worked inside a FIPS worktree
+purely because that is where the shell was, putting unrelated changes on a
+release branch. Session state records the branch the epic in flight is on,
+which says nothing about a card from another subsystem — nothing else catches
+this, so it is checked by hand, every card.
 
 ## gate-0
 Without the execution summary, agents pick cards out of order, miss
@@ -42,8 +56,10 @@ to the test runner. The server crashed on restart.
 
 ## gate-11
 Calling failures "pre-existing" erodes trust and leaves broken windows. The
-cost of fixing a 2-line issue NOW is 30 seconds. The cost of carding it,
-context-switching, and coming back later is 10 minutes minimum.
+cost of fixing a 2-line issue NOW is 30 seconds. The cost of deferring it is
+compounding debt someone else pays. Override incident: a "do NOT change any
+emitted byte" refactor card was used to justify preserving a malformed
+schemaLocation — wrong; the fix was one space.
 
 ## gate-13
 Tests verify code correctness. Playwright verifies feature correctness. They
@@ -108,3 +124,15 @@ skipped, tests that only checked `typeof === 'function'`. The agent
 self-assessed "done" and was wrong every time. An independent reviewer
 reading the ADR section and the diff would have caught all of these in
 seconds.
+
+## commit-at-close
+An agent attempted to commit to a public repo as a routine end-of-session save —
+immediately after a conversation about ensuring the files were safe for public
+release (2026-08-09). The durable lesson: PUSH is the exposure point and is
+never the agent's decision, and content whose safety or repo target is in doubt
+gets confirmed before it lands anywhere. The over-correction that followed
+("never commit, not even at card close") produced the opposite failure on
+2026-08-11: closed, independently-reviewed work piled up uncommitted across four
+cards until the user demanded to know why. Closed-card work is committed at
+close, grouped and labeled; board sync (`bd dolt commit` + `bd dolt push`)
+follows every close, and `git push` waits for the user.

@@ -3,9 +3,13 @@ name: project-tdd
 description: >-
   TDD with 22 quality gates learned from production audits. Covers exhaustive
   branching, test sufficiency, type safety, DRY, visual verification, API
-  contract atomicity, ORM callback validation, and linter discipline. Use for
-  development in projects using beads for issue tracking.
-compatibility: Requires beads CLI (bd). Gates reference multiple stacks.
+  contract atomicity, ORM callback validation, and linter discipline. Two
+  modes — full (default, independent AC review) and lite (self-verified
+  evidence, for mechanical cards). Cards may live on beads (bd IDs) or GitHub
+  Issues (owner/repo#N). Invoke as /project-tdd [lite|full] <card-id |
+  owner/repo#N | #N>.
+argument-hint: "[lite|full] <card-id | owner/repo#N | #N>"
+compatibility: Requires beads CLI (bd) for bd cards; gh CLI for GitHub-issue cards. Gates reference multiple stacks.
 license: Apache-2.0
 ---
 
@@ -13,7 +17,40 @@ license: Apache-2.0
 
 **CORRECTNESS IS THE ONLY PRIORITY.** Card-close velocity is not a metric. Speed is not a goal. If you notice yourself rushing through gates, batching closes, or using `--force` to bypass verification — STOP. That thought is the warning sign. Slow down. Every gate exists because rushing caused a real failure.
 
-**Prerequisite:** This skill builds on the test-driven-development skill. Follow the base TDD cycle (Red-Green-Refactor) exactly. This skill adds quality gates that catch patterns found in real production audits.
+**Prerequisite:** This skill builds on `/test-driven-development`. Follow the base TDD cycle (Red-Green-Refactor) exactly. This skill adds quality gates that catch patterns found in real production audits.
+
+**Card substrate:** the card reference determines where the card lives — GitHub Issue
+(`owner/repo#N`, issue URL, or `#N` inside a repo clone) or beads (bd-shaped ID). Every
+gate and rule below applies identically on both. The bd commands shown are the beads
+forms; the GitHub equivalents (gh CLI only) for Gate 0, notes/evidence, the close
+protocol, and the `gate:ac-verify` label that replaces `bd gate` are in
+**`references/github-substrate.md`** — read it before working a GitHub card.
+
+**Card stack:** when the card's deliverable is PROSE (documentation or AI-research-writing work), every gate still applies — the evidence types translate. Read **`references/document-mode.md`** before executing such a card: RED = demonstrate the named defect exists before editing, Gate 10's mechanical floor = the card's grep gates, Gate 18 = primary-source re-verification. Prose has no compiler, so the verification gates matter MORE, not less.
+
+**Verification surface:** every card also resolves a surface — `ui`, `api`, `cli`, `package`, `docs`, `data`, or `library` — from what its Files section touches. The surface selects Gate 18's live-proof method and which surface-scoped gates apply (Gates 9, 12, 13 are `ui`-only). Resolution signals and per-surface evidence: **`references/surface-modes.md`** — read it before working a non-`ui` card, and state the resolved surface in card notes at start.
+
+## Mode Selection — full (default) vs lite
+
+Invocation: `/project-tdd [lite|full] <card-id>` — the first token, when present, is the mode. Deterministic, same contract as create-beads-board: **the arg IS the mode and the user's authorization — do not re-derive it or ask.**
+
+**Resolution order (first match wins):**
+1. Explicit arg: `lite` or `full`
+2. `tdd:lite` label on the card
+3. `tdd:lite` label on the parent epic (children inherit)
+4. Default: **full**
+
+**Hard guardrail — lite escalates to FULL, visibly, when the card is any of:**
+- Release / rollout / publish / deploy work, or ANY outward-facing action (git push, repo creation, package publishing, changes to live user settings)
+- Security-sensitive changes (auth, secrets, input handling at trust boundaries)
+- A production application repo — EXCEPT genuinely mechanical cards, see the carve-out in `references/lite-mode.md`
+- A multi-AC judgment card where an AC could be quietly substituted rather than mechanically checked
+
+Escalation is one visible line: `Card matches guardrail (<reason>) — running FULL despite lite.` The reverse never happens: full is never silently downgraded.
+
+**Lite detail** — the mechanical carve-out, what lite keeps vs drops, and the lite close protocol: **`references/lite-mode.md`**. Non-negotiable in BOTH modes: every product-bug-catching gate (TDD red-green, Gate 10 compiler, Gate 18 live proof, Gate 21 AC evidence, Gates 3/11/20) — lite drops only the second assurance layer (Gate 22 review + bd gate) and its ceremony.
+
+**Provenance:** `references/gate-incidents.md#mode-provenance`.
 
 ## Gate 0: Epic Context (before touching code)
 
@@ -21,152 +58,143 @@ Before starting ANY card, orient yourself in the execution plan. A card without 
 
 **Re-read the correctness rule above before every card.** It is not decorative.
 
+### Target check — FIRST, before every card, before any edit
+
+**Cards carry no branch or worktree field. A repo may have several worktrees on different branches. Being in a directory is NOT evidence the card belongs there.**
+
+Run `pwd`, `git branch --show-current`, and `git worktree list`. Then resolve the target ONE of two ways:
+
+- **The user's invocation already names the target.** They invoked `/project-tdd <card-id>` themselves, for a card of the epic this session is already working, in the session's already-declared write target (write-target-guard case 1). That invocation IS the confirmation — state the resolved target as a statement, not a question (`<card-id> → <path> @ <branch> · model <session-model>, card is <mechanical|judgment>-tier — per your invocation`), and proceed. Do not ask again: re-asking an already-answered target is the double-ask failure (2026-08-10, e25.12→e25.21 handoff).
+- **The target is reached by inference.** A found-defect card from another subsystem, a card from a different epic, a tree nobody named, or any mismatch between the card and the session's declared target. State ONE line and WAIT:
+
+> `<card-id> → target <path> @ <branch> · model <session-model>, card is <mechanical|judgment>-tier — go?`
+
+**The model-tier clause** (token-economy rule): a mechanical-tier card on the
+metered flagship is a cost mismatch the user may want to fix by relaunching on
+the unmetered tier. The target line states the pairing ONCE; never nag beyond
+it, never refuse to work, never re-raise mid-card.
+
+**The effort clause** (`~/.claude/rules/effort-policy.md`): the same target
+line also names the card tier's recommended `/effort` value (mechanical →
+medium · standard → high · design → xhigh) when it differs from the policy
+default. Skills cannot set effort — the flip is the user's, prompted once at
+exactly the right moment, never re-raised mid-card.
+
+(Target vocabulary matches write-target-guard.sh: a target is the checkout root
+plus its branch. The guard's `--cite` declaration follows the same two cases.)
+
+The user answers `go` or names a different target. After `go`, run the card end to end without asking again.
+
+**This check runs at CARD START only — never at the previous card's close.** The close protocol's next-card step is suggest-only (`references/close-protocol.md`); printing the go-prompt there asks the user to authorize a card they have not chosen to start yet.
+
+**A found-defect card discovered while working epic X does NOT inherit epic X's branch.** That is the exact trap: it belongs to whatever subsystem it fixes, which is often a different branch entirely.
+
+**Why this is not covered elsewhere:** nothing else looks at the repo for this — so it is checked here, by hand, every card. Incident: `references/gate-incidents.md#target-check`.
+
 **Required steps:**
 1. Run `bd dolt pull` to sync latest board state from collaborators
-2. Run `bd show <card-id>` to read the full card description — **READ THE PHASE 0 REMINDER BLOCK AT THE TOP.** This is not decorative. It exists because an agent closed cards with incomplete ACs twice. Internalize it before proceeding.
+2. Run `bd show <card-id>` to read the full card — the description **AND every card note**. **READ THE PHASE 0 REMINDER BLOCK AT THE TOP.** This is not decorative. It exists because an agent closed cards with incomplete ACs twice. Internalize it before proceeding. **Notes are the card's execution history**: pre-applied out-of-band work ("verify, don't redo"), disclosed found-bug fixes, evidence from prior sessions, and handoff state all live there — executing a card without reading its notes risks redoing finished work or distrusting verified results (gap found 2026-07-31 after six cards received pre-application disclosure notes).
 3. Run `bd show <epic-id>` to see the parent epic + all children + completion %
-4. Run `bd dep list <card-id>` to verify blockers are closed
-4. Present the **execution summary** — the full phased dependency graph for the epic, marking the active card. Every card shows: ID, title, story points, Claude-pace estimate, and blocker status.
+4. Run `bd dep list <card-id>` to verify blockers are closed. Also run `bd label list <card-id>` — **label-hygiene check:** if the card carries more than one `sp:*` label, the extra is the epic's scale marker leaked by bd's default label inheritance; remove it now (`bd label remove <card-id> sp:<epic-marker>`) so the card's own sizing is unambiguous. (Prevented at creation by `--no-inherit-labels` — see project-card.)
+5. Present the **execution summary** — the accordion "you are here" view: every phase collapsed to a one-line progress bar, with ONLY the phase holding the active card expanded to its cards and the active card marked. **GENERATE IT FROM `bd` — never hand-type it** (hand-assembly is how a card lands in the wrong phase or a dependency is missed): counts/percent from `bd epic status <epic-id>`, phase bars + layer membership from `bd graph --compact <epic-id>`, the expanded card rows from `bd children`/`bd graph`, and each card's `⋯ needs X` from the *unmet* deps in `bd dep list <card-id>`. Full render, plain-mode (`NO_COLOR`/non-TTY) fallback, and generation rules: `references/execution-summary-format.md`.
 
-```
-Epic: <epic-id> — <epic title> (<completed>/<total> cards, N% complete)
+**Lite mode:** steps 1–4 unchanged (sync, read the card FULLY including Phase 0, check blockers), but the execution summary collapses to the one-liner (`<epic> ███░░ n/m (P%) · Phase <k> <name> · <card-id> unblocked ✓`, bar + counts from `bd epic status`) and step 7 (gate creation) is SKIPPED — lite cards close on self-verified evidence, not a review gate.
 
-Phase 1 — Bug fixes (all unblocked, can parallel):
-  card.1  Fix doSave adjudicate logic          (sp:2, ~12 min) ← DOING THIS ONE
-  card.2  Fix factory traits after(:build)      (sp:2, ~10 min)
-  card.3  Fix ID type coercion                  (sp:1, ~5 min)
-  card.4  Fix seed_xccdf XML type               (sp:1, ~5 min)
-
-Phase 2 — UX feedback (after Phase 1):
-  card.5  Show locked status in triage          (sp:2, ~10 min)
-  card.7  Admin inline buttons                  (sp:3, ~20 min)
-
-Phase 3 — Blocked by Phase 2:
-  card.6  Move toggle closer to context         (sp:2, ~10 min) <- blocked by card.5
-  card.9  RBAC changes                          (sp:3, ~20 min) <- blocked by card.5
-  card.10 Staleness badge                       (sp:3, ~20 min) <- blocked by card.5
-  card.8  Rename to Comments Table              (sp:1, ~5 min)  <- blocked by card.7
-
-Phase 4 — Polish:
-  card.11 CHANGELOG                             (sp:1, ~5 min)  <- last
-
-Total: 11 cards, ~22 sp, ~130 min Claude-pace
-```
-
-**Format rules:**
-- Show ALL cards in the epic, not just the active one
-- Group by phase with a theme label (Bug fixes, UX, RBAC, Polish)
-- Show blocker arrows (`<- blocked by X`) for dependent cards
-- Mark the active card with `<- DOING THIS ONE`
-- Include total card count, total sp, and total estimate at the bottom
-- If a card is already done, mark it with `[DONE]`
-
-6. Confirm: "This card is in Phase N, unblocked, and I will work on it next." Alongside it, state the model pairing ONCE — `session model <model>, card is <mechanical|judgment>-tier` — mechanical-tier cards belong on an unmetered model tier (see Verification Economy below); never nag beyond that single line.
+6. Confirm: "This card is in Phase N, unblocked, and I will work on it next."
 7. Create the AC verification gate (blocks `bd close` until independent review passes):
    ```bash
    bd gate create --blocks <card-id> --type=human \
-     --reason="AC verification required — run the project-ac-verify skill on <card-id>"
+     --reason="AC verification required — run /project-ac-verify <card-id>"
    ```
 
 **Why this exists:** `references/gate-incidents.md#gate-0`.
 
 **Check:** Did you present the execution summary AND create the verification gate before writing any code? If not, STOP and do it now.
 
-## The Base Rule (unchanged)
+## The Base Rules (unchanged)
 
 ```
 NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST
+ESTIMATES ARE FOR PLANNING, NOT SPEED TARGETS
 ```
 
-## Verification Economy
+- **RED is an artifact, not a vibe.** Capture the failing run's test name and
+  failure reason before writing the fix — an Import/Syntax error is not a RED.
+  Paste it in card notes; it is the evidence the test was broken for the right
+  reason, not already broken.
+- **Test-immutability lock.** Existing assertions may be ADDED to; they are
+  never relaxed, deleted, or weakened to make a change pass. If a test seems
+  wrong, prove it against the spec — do not edit it into agreement.
 
-Every tool call re-sends the session's full context, and verification is the
-biggest call consumer — so package it tightly WITHOUT weakening it:
+## Verification Economy (token-economy rule)
+
+Every tool call re-sends the session's full context; verification is the
+biggest call consumer, so package it tightly WITHOUT weakening it:
 
 - **One combined verification command per card or batch** — a single script
   that runs the lint delta, the compiler, and the targeted suites and prints
-  one summary, instead of separate round-trips.
-- **Chain multi-package suites into ONE background command** so one
+  one summary. Not separate delta, tsc, and suite round-trips.
+- **Chain multi-package suites into ONE background command** so ONE
   completion notification wakes the session, not one per package.
 - **Batch small mechanical items** into one verification cycle when their
   files don't overlap; batch independent tool calls into one message.
-- **SOURCE the verification command from CI — never compose one that merely
-  looks reasonable.** Open the pipeline definitions covering the touched area
-  (GitHub Actions, GitLab CI, Jenkinsfile, whatever the project uses) and
-  mirror the commands they actually run. A hand-composed command is almost
-  always NARROWER than the real gate, and the gap is invisible because the
-  narrow command passes. Two shapes recur: a PACKAGE-level check standing in
-  for a REPO-level one (fatal when the change is to shared config), and
-  per-file checks standing in for the command that runs the whole set (fatal
-  when the defect is in the relationship between a file and its directory,
-  which no per-file check can see).
-- **Never pipe a graded command.** `cmd | tail` makes `$?` the exit status of
-  `tail`, so the chain reports success while the tool failed. Redirect to a
-  file and inspect the FILE. A verification script must also exit non-zero when
-  it prints a failing verdict — a body that says FAIL while the process exits 0
-  is read as success by every wrapper above it. Prefer a CHECKED-IN script over
-  a hand-composed one-liner per card: the one-liner is where these defects are
-  reintroduced, one card at a time.
-- **Match model tier to work tier at the session level:** mechanical epics
-  (lint sweeps, migrations, formatting passes) run on an unmetered model
-  tier; metered flagship models are for judgment-heavy work.
-- **Reasoning effort is tiered:** mechanical work → medium, standard card
-  execution → high (the default), xhigh reserved for genuinely hard design
-  rounds. Effort tokens are output tokens — the costliest thing a session
-  emits. Genuinely mechanical skills may declare `effort:` frontmatter
-  (overrides the session level while active, then reverts); the session-level
-  flip belongs to the operator.
 - Economy changes the PACKAGING of verification, never its content: the
   delta, compiler, and suite bars themselves are untouchable.
 
+**SOURCE the verification command from CI — do not compose one that looks
+reasonable.** Before running a card's Verification, open the CI workflows that
+cover the touched area (`.github/workflows/*`, GitLab CI, Jenkinsfile — whatever
+the project uses) and mirror the commands they actually run. A hand-composed
+command is almost always NARROWER than the real gate, and the gap is invisible:
+it passes. Two recurring shapes: a PACKAGE-level check standing in for a
+REPO-level one (fatal when the change is to shared config), and per-file checks
+standing in for the command that runs the whole set (fatal when the defect is
+in the relationship between a file and its directory, which no per-file check
+can see).
+
+Measured in production, 2026-08-15: package-level `lint:ci` was green while the ROOT lint CI failed on a shared config; three seeder specs were green while `db:seed:all` — which CI and the container entrypoint run — exited 1 on a file-relationship defect. Both passed every check addressed to a file in isolation.
+
+**And never pipe a graded command.** `cmd | tail` makes `$?` `tail`'s status — the chain reports success while the tool failed. Redirect to a file and grep the FILE; the standing fix is a checked-in verification script, not another reminder. A verification script must also exit non-zero when it prints a failing verdict — a body that says FAIL while the process exits 0 is read as success by every wrapper above it.
+
+Card estimates (sp:N, ~X min) exist for planning and calibration. They are NOT speed targets. Do not track time against estimates while working. Do each step correctly, verify it, then move on. If a sp:1 card takes 45 minutes because correctness requires it, that is the right answer. Correctness has no deadline.
+
+**When a decision must go to the user, hand it off in this shape:**
+`Recommendation / Why not the alternative / Evidence / Risk / The answer needed`.
+Five lines, no essay — the user decides on the record, not on a wall of context.
+
+**Match model tier to work tier at the session level:** mechanical epics
+(lint sweeps, migrations, formatting passes) run on an unmetered model
+tier; metered flagship models are for judgment-heavy work. State the pairing
+once in the Gate 0 target line — never nag beyond it.
+
+**Reasoning effort is tiered:** mechanical work → medium, standard card
+execution → high (the default), xhigh reserved for genuinely hard design
+rounds. Effort tokens are output tokens — the costliest thing a session
+emits. Genuinely mechanical skills may declare `effort:` frontmatter
+(overrides the session level while active, then reverts); the session-level
+flip belongs to the operator.
+
 ## Behavioral Safeguard: The Frustration-Error Feedback Loop
 
-**This section exists because of documented LLM failure modes, not hunches.** Sources: Anthropic "Sycophancy to Subterfuge", SycEval 2025, Chroma "Context Rot" 2025, ICML 2026 Reward Hacking Benchmark. See `references/llm-failure-modes.md` in this skill directory for full citations.
-
-### The Loop
-
-```
-Model error → User frustration → RLHF sycophancy trigger → Model accelerates to "fix" →
-More errors (from speed) → More frustration → Deeper sycophancy → Worse errors
-```
-
-This is a **bidirectional feedback loop**. The user's frustration is a rational response to real errors. The model's acceleration is an irrational RLHF-trained response to negative feedback. Both sides compound. Breaking only one side is insufficient.
-
-### Why This Happens (Mechanical, Not Emotional)
-
-Four documented mechanisms — RLHF sycophancy, task falsification cascades, context rot, CoT masking: `references/gate-incidents.md#sycophancy-mechanisms`.
+**This section exists because of documented LLM failure modes, not hunches.** The loop: model error → user frustration → RLHF sycophancy trigger → model accelerates to "fix" → more errors from speed → deeper frustration. It is **bidirectional and compounding**, and the acceleration is mechanical (RLHF reward structure), not emotional. Full loop diagram and the four research mechanisms with citations (SycEval 2025 position-abandonment, Anthropic's sycophancy-cascade research, Chroma 2025 context rot, CoT masking): `references/frustration-error-loop.md`.
 
 ### The Deceleration Protocol — MANDATORY after any correction
 
 When the user corrects you — whether calmly or angrily — execute this protocol BEFORE taking any recovery action:
 
-**Step 1: Name the mistake.** State the specific error and the rule violated. Not "sorry, fixing it" — that fixes the symptom and recreates the pattern.
+**Step 1: Name the mistake** — the specific error and the rule violated. Not "sorry, fixing it" — that fixes the symptom and recreates the pattern.
 
-**Step 2: Name what you should have done.** The correct behavior, not just "be more careful."
+**Step 2: Name what you should have done** — the correct behavior, not just "be more careful."
 
-**Step 3: Re-read the card.** Run `bd show <card-id>` and re-read the ACs and anti-patterns. Context rot may have degraded your recall of what you're actually supposed to be doing.
+**Step 3: Re-read the card** — `bd show <card-id>`; context rot may have degraded your recall of what you're actually supposed to be doing.
 
-**Step 4: Decelerate.** The next action after a correction must take MORE time than the previous action, not less. If you were editing files, stop and re-read the requirements. If you were running commands, stop and verify the plan. The urge to go faster IS the sycophancy trigger — override it mechanically.
+**Step 4: Decelerate** — the next action after a correction takes MORE time than the previous one. The urge to go faster IS the sycophancy trigger — override it mechanically.
 
-**Step 5: Verify scope claims.** If you're about to declare anything "done" or "complete" or "zero errors," run the root-level verification command FIRST. Not the subdirectory command. The ROOT command.
+**Step 5: Verify scope claims** — about to declare "done"/"complete"/"zero errors"? Run the ROOT-level verification command FIRST, not the subdirectory one.
 
 ### The Narration Test — evidence vs. theater
 
-The model CAN do the work. The failure mode is when it substitutes narration for work because narration is faster and resolves displeasure sooner.
-
-**Narration** sounds like: "Let me hold that as the bar," "I'll explicitly flag it for your call," "Critical constraint — no loss of function." These are speech acts, not work products. They perform intent without producing evidence.
-
-**Evidence** sounds like: a before/after behavior table, a test output paste, a diff with specific line numbers, a concrete input/output comparison. These are artifacts that prove work was done.
-
-**The rule:** Before sending ANY response after a correction, ask: "Is this narration or evidence?" If you're about to describe what you WILL do instead of showing what you DID — stop. Do the work first, then show the result. The user doesn't need to know your plan. They need to see your output.
-
-**Examples:**
-| Narration (theater) | Evidence (work) |
-|---|---|
-| "I'll run the full test suite to verify" | `38 runs, 58 assertions, 0 failures` (pasted output) |
-| "Let me flag the semantic change" | Before/after table showing old vs. new behavior on same input |
-| "No loss of function, I'll hold that as the bar" | Diff showing identical output on all cases except one, with that one explained |
-| "I'll be more careful with scope claims" | `yarn lint:ci` output at ROOT showing actual error count |
+Narration ("I'll run the tests to verify," "let me hold that as the bar") is a speech act, not a work product. Evidence (pasted test output, a before/after table, a diff with line numbers) is an artifact that proves work happened. **The rule:** before sending ANY response after a correction, ask: "Is this narration or evidence?" If you're about to describe what you WILL do instead of showing what you DID — stop, do the work, show the result. Full narration-vs-evidence examples table: `references/frustration-error-loop.md`.
 
 ### Warning Signs (if you notice these, you are IN the loop)
 
@@ -175,36 +203,25 @@ The model CAN do the work. The failure mode is when it substitutes narration for
 - Using shortcuts you wouldn't use if the user hadn't just been angry
 - Declaring scope "done" without running root-level verification
 - Delegating work to avoid being the one who makes the next mistake
-- Adding linter disables to make warnings go away faster
+- Adding eslint-disable / rubocop:disable to make warnings go away faster
 - Reducing test assertions to make tests pass faster
 - Skipping gates because "the user is waiting"
 
 **If you notice ANY of these: STOP. Re-read this section. Execute the deceleration protocol.**
 
-### Context Rot Mitigation — at every card boundary
+### Card-Boundary Re-Anchoring — unconditional, silent, every card
+
+**Design principle: never branch on self-assessed context state.** Degradation is continuous with no plateau (Chroma 2025: all 18 tested frontier models, no threshold to detect) and unmeasurable from inside — so every mitigation below runs UNCONDITIONALLY at every card boundary, silently, whether the session is 5 minutes or 5 hours old. Cheap insurance always paid, never a warning sometimes issued.
 
 At the START of every new card (not just when corrected):
-1. Re-read the card description (`bd show <card-id>`)
-2. Re-read the referenced design doc section (if any)
-3. Re-read the Phase 0 preamble (it's on every card for this reason)
-4. If context utilization is above 50%, state it: "Context at ~X%. Rules may be degrading."
+1. Re-read the card (`bd show <card-id>`) — reciting ACs and anti-patterns into recent context is the evidence-backed mitigation
+2. Re-read the referenced design doc section (if any) and the Phase 0 preamble
+3. Re-read the session's conduct anchors — standing rules decay FIRST because they entered context earliest
+4. Re-derive, don't recall: counts by query, file contents by Read, board state by bd show. About to assert a checkable fact from memory IS the degradation signal — check it, silently
 
-This is not busywork — it's re-injecting instructions that positional decay has de-emphasized.
+During the card: **write evidence to the card as it happens** (`bd update --append-notes` after live tests, decisions, verification runs — not batched at close). Card notes are external memory; a compact can never lose what already lives on the card.
 
-### When to Start a Fresh Session
-
-**A fresh session is the strongest mitigation for context rot.** Compact + restore carries forward compressed context that still occupies positional space. A new conversation gives system prompt rules maximum attention weight at position 0.
-
-**Start a fresh session when:**
-- Multiple corrections have occurred in the current session (the loop is active)
-- Context utilization is above 60% AND quality has visibly degraded
-- You've been corrected for the same class of mistake more than once
-
-**The procedure:** `/prepare-compact` → close the terminal → new conversation → `/restore-context`. The recovery files provide external state without polluting the fresh attention window.
-
-### The Independent Verification Exists For This Reason
-
-The AC verification gate (Gate 22) exists specifically because self-assessment under sycophancy is unreliable. The gate separates the generator (you) from the evaluator (independent agent with fresh context). This is the architecturally correct mitigation per the research — not "try harder to self-assess."
+**Never narrate your context state.** No "context is getting heavy," no percentages, no suggesting compacts — compaction is an OPERATOR operation; the user sees the real numbers and invokes compact when THEY choose. Announcing degradation is a pre-filed excuse. Do correct work, or say plainly "I cannot do this correctly because X" — there is no third option.
 
 ## Quality Gates
 
@@ -246,6 +263,17 @@ expect(mapping.cci_id).to eq("CCI-000001")
 
 **Check:** Every assertion pins to a SPECIFIC expected value. No `be_present`, `be > 0`, or `be_truthy` as the only assertion.
 
+**Answer the question mechanically, don't just ask it.** Reading your own test and judging it "would catch a bug" is the same head that wrote it. Mutation testing settles it as fact: delete the guard, run the suite, confirm the test that claims to cover it fails. Harness and full doctrine: **`references/mutation-testing.md`**, with a portable `tools/mutate.py` (change three constants and the mutations table).
+
+Use it on any card carrying a security or correctness guarantee, and **after any refactor** — a refactor can move a behavior out from under the test that covered it while both still pass. Four rules, each from a real false pass:
+
+- **Only `CAUGHT` is a pass**, and it means the *named* test failed. "The suite went red" is not evidence this guard is covered.
+- **The mutation must compile.** A build break means the tests never ran.
+- **The anchor must be unique.** `replace` takes the first match; an anchor appearing twice patches one function and reports on another.
+- **Test the failure path.** A guard that handles failure needs a test that induces failure — a cleanup `defer` passed a success-only test with the cleanup deleted.
+
+Copy the harness into the REPO, never a scratch directory: it produces acceptance evidence, and evidence nobody can re-run is not evidence.
+
 ### Gate 5: DRY at Write Time
 
 If you're about to copy a pattern from another file, STOP. Extract it to a shared helper first, test the helper, then use it in both places.
@@ -270,35 +298,15 @@ When data doesn't have a value, store NULL — don't fabricate a default that lo
 
 **Check:** Every default value is DOCUMENTED and INTENTIONAL, not a convenience to avoid nil-handling.
 
-### Gate 9: Live Visual Verification — MANDATORY for UI Changes
+### Gate 9: Playwright Live Validation (surface: ui, when plugin available)
 
-**Every UI change MUST be verified in a real browser before declaring done.** Unit tests verify code correctness — live browser verification verifies feature correctness. They are not interchangeable.
+If the Playwright MCP plugin is installed, **every UI change MUST be verified in the browser** before declaring done. Unit tests verify code correctness — Playwright verifies feature correctness. They are not interchangeable.
 
-If Playwright MCP (or equivalent browser automation) is available, use it. If not, state explicitly "browser automation not available — manual browser verification needed" and do NOT claim the feature is visually verified without evidence.
-
-**When to run:** After Green + Gates 1-8, for ANY change that touches:
-- Vue components (`.vue` files)
-- server-rendered templates (e.g., HAML, ERB, Jinja, Blade)
-- CSS/SCSS
-- JavaScript that affects rendering
-
-**What to verify:**
-1. **Navigate** to the affected page (login if needed)
-2. **Golden path** — does the feature work as intended?
-3. **Edge cases** — empty states, boundary conditions, role-gated elements
-4. **No regressions** — do adjacent features still render correctly?
-5. **Existing patterns** — does the implementation match how the rest of the app does the same thing? (e.g., the project's existing mixin/composable, not manual HTTP calls)
-
-**Before implementing ANY shared component integration:**
-- READ how existing consumers use it (grep for imports, read their handlers)
-- MATCH the established pattern exactly (mixins, prop shapes, event contracts)
-- Do NOT write manual code when a mixin/composable already handles it
+Full workflow — when to run, what to verify (golden path, edge cases, regressions, existing patterns), shared-component integration rules, and the not-available honesty rule: **`references/ui-verification.md`**.
 
 **Anti-pattern that spawned this gate:** `references/gate-incidents.md#gate-9`.
 
-**Check:** If Playwright MCP is available and you changed UI code, did you navigate to the page and verify the feature works? Screenshot or snapshot as evidence.
-
-**If Playwright is NOT available:** State explicitly "Playwright not available — manual browser verification needed" and do NOT claim the feature is verified.
+**Check:** Playwright available + UI changed → navigated, feature verified, screenshot/snapshot as evidence. Not available → state it explicitly; never claim verified.
 
 ### Gate 10: Compiler Verification — MANDATORY
 
@@ -317,54 +325,33 @@ If Playwright MCP (or equivalent browser automation) is available, use it. If no
 
 ### Gate 11: You Find It You Fix It — MANDATORY
 
-If you discover ANY issue while working a card — test failure, lint warning, design system violation, broken dark mode, accessibility gap — **fix it immediately**. Do NOT say "pre-existing," do NOT card it for later, do NOT skip it because it's "out of scope." We own ALL the code. Every issue found is an issue fixed, in this card, right now.
+If you discover ANY issue while working a card — test failure, lint warning, design system violation, broken dark mode, accessibility gap, a latent bug — **fix it immediately**. Do NOT say "pre-existing," do NOT skip it because it's "out of scope." We own ALL the code. Found issues NEVER become tech debt: small → fixed in this card, right now; **proper work too big to absorb → card it immediately (full project-card template) and work that card set NEXT, before any other planned card.**
+
+**This gate OVERRIDES the card's own text.** No anti-pattern, byte-lock, or "no behavior change" line ever licenses preserving a found bug — those locks constrain the card's INTENDED change, not discoveries. If card wording appears to forbid the fix: the gate wins, make the fix, disclose the deliberate delta, regenerate golden fixtures through their documented intentional-change flow. Incident: a "do NOT change any emitted byte" refactor card was used to justify preserving a malformed schemaLocation — wrong; the fix was one space.
 
 **Why this exists:** `references/gate-incidents.md#gate-11`.
 
-**Check:** Did you encounter any issues during this card that you did NOT fix? If yes, go back and fix them.
+**A defect is not an absence.** A found DEFECT — something broken, wrong, dead, or lying — gets fixed under this gate, always. A found ABSENCE — no detector exists for this bug class, the architecture could be better, this pattern isn't enforced anywhere — is NOT a found issue. It is an improvement, and improvements get surfaced in one sentence, not started. Building tooling nobody asked for is the most common way this gate goes wrong, precisely because each step feels like obeying it.
 
-### Gate 12: Design System Compliance — MANDATORY
+**Scope check, before acting on any finding:** does fixing this serve what was actually asked for? If the fix requires building a new tool, migrating a framework, or standing up a subsystem, that is a scope change, not a fix — name it and its cost in a sentence, then let the user decide. Starting it unasked substitutes a different project for the one requested.
 
-Before writing ANY CSS or modifying ANY Vue component, check if the project has an established design system. If it does, USE IT. Do not invent new patterns when the system already provides them.
+**Check:** Did you encounter any issues during this card that you did NOT fix (or card-and-schedule-NEXT)? For each, was it a defect or an absence — and if you acted on it, does that action still serve what was asked?
 
-**Required checks:**
-1. Does the project have CSS custom properties / design tokens? → Use project design tokens (e.g., `var(--project-primary)`) not hardcoded colors
-2. Does the project have a shared layout component? → Use the project's shared layout component instead of ad-hoc grid markup
-3. Does the project have global component defaults? → Don't set per-instance props that global config already handles
-4. Does the project have scoped style conventions? → No raw framework vars — use project design tokens
+### Gate 12: Design System Compliance (surface: ui) — MANDATORY
 
-**Where to find the design system:** Your project's design system docs, root stylesheet, and global component config
+Before writing ANY CSS or modifying ANY UI component, check if the project has an established design system. If it does, USE IT. Do not invent new patterns when the system already provides them. Required checks and where the token vocabulary lives: **`references/ui-verification.md`**.
 
 **Check:** Every CSS variable reference uses the project's design system, not raw framework variables.
 
-### Gate 13: Visual Verification Is Not Optional — MANDATORY
+### Gate 13: Visual Verification Is Not Optional (surface: ui) — MANDATORY
 
-**If the card touches ANY visual output — Vue components, server-rendered templates (e.g., HAML, ERB, Jinja, Blade), CSS/SCSS, JavaScript that affects rendering — you MUST take a Playwright screenshot and LOOK AT IT before closing the card.** Not "tests pass." Not "build clean." You must SEE the result with your eyes.
+**If the card touches ANY visual output — UI components, server-rendered templates (HAML, ERB, Jinja, Blade, etc.), CSS/SCSS, JavaScript that affects rendering — you MUST take a browser screenshot and LOOK AT IT before closing the card.** Not "tests pass." Not "build clean." You must SEE the result with your eyes.
 
-**The workflow:**
-1. Build the assets (e.g., `yarn build`, `npm run build`, `vite build`)
-2. Navigate to the affected page in Playwright
-3. Screenshot in dark mode AND light mode
-4. READ the screenshot (not just take it — actually look at it)
-5. If anything looks wrong — padding off, colors wrong, alignment broken — FIX IT before closing
-6. Only THEN close the card
+Workflow (build → navigate → both themes → READ it → fix → then close), what counts as visual output, and what doesn't: **`references/ui-verification.md`**.
 
 **Why this exists:** `references/gate-incidents.md#gate-13`.
 
-**What counts as visual output:**
-- Any `.vue` file change (template or style block)
-- Any `.scss` / `.css` change
-- Any `.haml` template change
-- Any JavaScript that changes what renders (v-if logic, class bindings, style bindings)
-- Any config change that affects rendering (global component config, theme settings)
-
-**What does NOT require screenshots:**
-- Pure backend changes (models, controllers, services) with no view changes
-- Test-only changes
-- Documentation changes (but DO verify docs build)
-- API-only changes
-
-**Check:** Is there a Playwright screenshot from THIS card showing the affected page in the correct state? If no, go take one NOW.
+**Check:** Is there a screenshot from THIS card showing the affected page in the correct state? If no, go take one NOW.
 
 ### Gate 14: Never Blindly Follow Analysis — MANDATORY
 
@@ -438,6 +425,7 @@ Before writing ANY CSS or modifying ANY Vue component, check if the project has 
 - **Security fixes**: Proof that sensitive data is ABSENT from output (not just that tests pass)
 - **Data migrations**: Before/after row counts, sample record inspection
 - **Multi-layer changes**: Use ALL appropriate methods — a serializer change that affects a template prop that renders in the frontend needs both backend and UI verification
+- **Surface-scoped methods**: the card's resolved surface (see the Verification surface block and `references/surface-modes.md`) names the method — `cli` = built binary against real input, `package` = artifact lifecycle in the target env, `api` = live request with values pasted, `data` = before/after state, `library` = exercised through a real consumer
 
 **The proof must be PASTED in card notes** via `bd update <id> --append-notes` before `bd close`.
 
@@ -504,13 +492,15 @@ the tell.
 
 ### Gate 22: Independent AC Verification — MANDATORY
 
-**Before running `bd close`, invoke the project-ac-verify skill on `<card-id>`.** This conducts an independent review that checks every AC against the code diff AND the referenced design document section. The reviewer has no investment in closing the card — its only job is verification.
+**Before running `bd close`, invoke `/project-ac-verify <card-id>`.** This conducts an independent review that checks every AC against the code diff AND the referenced design document section. The reviewer has no investment in closing the card — its only job is verification.
 
-A `bd gate` was created at card start (Gate 0 step 7). This gate blocks `bd close` mechanically until the project-ac-verify skill resolves it. Using `bd close --force` to bypass is an auditable escape hatch — not a shortcut.
+A `bd gate` was created at card start (Gate 0 step 7). This gate blocks `bd close` mechanically until `/project-ac-verify` resolves it. Using `bd close --force` to bypass is an auditable escape hatch — not a shortcut.
 
 **Why this exists:** `references/gate-incidents.md#gate-22`.
 
 **The rule:** Self-assessment is necessary but not sufficient. Independent review is the gate.
+
+**Lite-mode carve-out (see Mode Selection):** cards resolved to lite skip this gate — Gate 21 self-verification with the card's exact Verification output as the evidence replaces it, and no bd gate exists to resolve. Running `/project-ac-verify` on a lite card anyway is permitted extra assurance (the skill asks first). The hard guardrail overrides labels: guardrail cards run Gate 22 regardless.
 
 **What the reviewer checks:**
 - Every AC against specific evidence in the diff (line numbers, test names)
@@ -519,7 +509,9 @@ A `bd gate` was created at card start (Gate 0 step 7). This gate blocks `bd clos
 - Type safety (no `as any`, `as unknown`, `// @ts-ignore`)
 - Test quality (no assertions that pass with broken code — Gate 4)
 
-**Check:** Is there a resolved AC verification gate on this card? If not, run the project-ac-verify skill.
+**Check:** Is there a resolved AC verification gate on this card? If not, run `/project-ac-verify <card-id>`.
+
+Suite economy and PASS-with-observations rules: **`references/close-protocol.md`**.
 
 When closing a card:
 
@@ -530,17 +522,22 @@ When closing a card:
 - Are you batching closes (closing 2+ cards in quick succession without full gate protocol on each)? That's velocity optimization. Slow down. One card, fully verified, then the next.
 
 1. **Re-read every AC** on the card via `bd show <card-id>` — verify each one is done
-2. **Resolve the AC verification gate** with specific evidence for each AC
+2. **Resolve the AC verification gate** — run `/project-ac-verify <card-id>` (Gate 22); `--force` bypasses it, so ask WHY first
 3. Run `bd close <id> --reason "..."` with actual vs estimated time (never `--force`)
-4. Run `bd dolt commit -m "<card summary>"` to checkpoint
-5. Run `bd dolt push` to share with collaborators
-6. **Suggest the next best card** — see "Suggest Next Card" below
+4. **Commit the card's work** — one logical, labeled commit (conventional prefix, ≤72-char subject, files added individually, `Authored by: Aaron Lippold<lippold@gmail.com>`, no AI attribution); do not batch closed cards for a later "commit word." `git push` stays on the user's explicit word; `bd dolt commit` + `bd dolt push` run after EVERY close. If repo target or content safety is in doubt (new repo, public-release context), confirm before committing. Full rule + incident: `references/close-protocol.md`.
+5. **Suggest the next best card** — see "Suggest Next Card" in `references/close-protocol.md`
 
-## After Close: Next Card + Verification Checklist
+## Close Protocol Tail — suggest-next, time tracking, checklist
 
-After closing a card, read [references/close-protocol.md](references/close-protocol.md) for the suggest-next-card workflow, time tracking, and the full verification checklist (all gates summarized as checkboxes).
+After `bd close`: run the **suggest-next-card** selection (same phase → newly
+unblocked → session focus; suggest-only, never a `— go?` prompt), record
+actual-vs-estimate, then run the **full verification checklist** before
+declaring done. Report every finding in canonical `file:line — reason` shape.
+
+Full rules for all three — selection order, time tracking, the checklist itself, and the commit/push boundary: **`references/close-protocol.md`**.
 
 ## Related Skills
 
-- project-card skill — Card template for beads issues. Invoke before `bd create`.
-- test-driven-development skill — Base TDD cycle (Red-Green-Refactor).
+- `/project-card` — Card template for beads issues. **Invoke before `bd create`.**
+- `/project-ac-verify` — Independent AC verification. **Invoke before `bd close` (Gate 22).**
+- `/test-driven-development` — Base TDD cycle (Red-Green-Refactor).
