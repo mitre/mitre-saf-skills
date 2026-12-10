@@ -22,6 +22,12 @@ if not cmd:
 print(cmd)
 " 2>/dev/null)
 
+# The directory the command will run in — used to resolve a relative --body-file path.
+HOOK_CWD=$(echo "$INPUT" | python3 -c "
+import sys, json
+print(json.load(sys.stdin).get('cwd', '') or '')
+" 2>/dev/null)
+
 # Only check actual `bd create` invocations.
 #
 # Parse the command line into shell tokens and look for command boundaries
@@ -30,8 +36,15 @@ print(cmd)
 #   - cat > /tmp/notes.md <<EOF ... bd create ... EOF
 #   - echo "running bd create"
 #   - comments and string literals
-INVOCATION=$(echo "$COMMAND" | python3 -c "
-import sys, shlex
+#
+# The same pass also reports, from the tokens of the matched invocation:
+#   - the path given to bd's native --body-file flag, if any
+# A help request (--help / -h) creates nothing, so that ONE invocation is skipped — a
+# real create elsewhere on the same command line is still validated.
+# Output: line 1 = yes | no, line 2 = the body file path (may be empty),
+#         line 3 = batch when the -f / --file form is used (else empty).
+PARSED=$(echo "$COMMAND" | HOOK_CWD="$HOOK_CWD" python3 -c "
+import os, sys, shlex
 src = sys.stdin.read()
 # Split on command separators that introduce a new command
 # (;, &&, ||, |, & at end). Keep things simple: only inspect the first
@@ -39,6 +52,8 @@ src = sys.stdin.read()
 import re
 segments = re.split(r'(?:;|&&|\|\||\||\n)', src)
 hit = False
+batch = False
+body_file = ''
 for seg in segments:
     seg = seg.strip()
     if not seg:
@@ -66,13 +81,44 @@ for seg in segments:
             if t.startswith('-'):
                 continue
             if t == 'create':
+                args = tokens[j + 1:]
+                if '--help' in args or '-h' in args:
+                    break
                 hit = True
+                if any(a in ('-f', '--file') or a.startswith('--file=') for a in args):
+                    batch = True
+                for k, a in enumerate(args):
+                    if a == '--body-file' and k + 1 < len(args):
+                        body_file = args[k + 1]
+                    elif a.startswith('--body-file='):
+                        body_file = a.split('=', 1)[1]
             break
+cwd = os.environ.get('HOOK_CWD', '')
+if body_file and not os.path.isabs(body_file) and cwd:
+    body_file = os.path.join(cwd, body_file)
 print('yes' if hit else 'no')
+print(body_file)
+print('batch' if batch else '')
 " 2>/dev/null)
+INVOCATION=$(printf '%s\n' "$PARSED" | sed -n 1p)
+BODY_FILE=$(printf '%s\n' "$PARSED" | sed -n 2p)
+BATCH=$(printf '%s\n' "$PARSED" | sed -n 3p)
 
 if [ "$INVOCATION" != "yes" ]; then
   exit 0
+fi
+
+# The -f / --file batch form cannot carry a template card. bd defines it as "one issue
+# per ## heading (### fields attach to that issue)", and the card template's body has ##
+# headings of its own, so the format and the template collide; nor can the cards inside
+# such a file be validated one by one here. Block it and name the fix.
+if [ "$BATCH" = "batch" ]; then
+  echo "BLOCKED: bd create -f/--file cannot be used for template cards." >&2
+  echo "" >&2
+  echo "bd's batch format is one issue per '##' heading, and the card template's body" >&2
+  echo "contains '##' headings of its own. Create each card separately:" >&2
+  echo "  bd create --title=\"...\" --body-file <file> --validate" >&2
+  exit 2
 fi
 
 # If the description is loaded from a file via $(cat /abs/path), read that file so the
@@ -84,6 +130,15 @@ fi
 DESC_FILE=$(echo "$COMMAND" | sed -n 's/.*cat \(\/[^) ]*\).*/\1/p' | head -1)
 if [ -n "$DESC_FILE" ] && [ -f "$DESC_FILE" ]; then
   COMMAND="$COMMAND $(cat "$DESC_FILE")"
+fi
+
+# bd's native --body-file flag is the form project-card mandates: the body never passes
+# through the shell at all. Read that file the same way. A missing file, or `-` (stdin,
+# which cannot be inspected here), leaves the sections unfound and the create is blocked.
+# (2026-12-09: the hook knew only the substitution form, so every card created the
+# mandated way reported all sections missing.)
+if [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; then
+  COMMAND="$COMMAND $(cat "$BODY_FILE")"
 fi
 
 # Required sections that must appear in the description
