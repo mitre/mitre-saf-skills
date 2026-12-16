@@ -193,7 +193,24 @@ features:
 - `public/` for favicons, `robots.txt`, CNAME, OG images
 - Relative paths for screenshots/diagrams (enables cache-busting)
 
-## 7. Dev Server and Build
+## 7. Links and the Base Path
+
+With `base: '/repo-name/'` set for a project site, VitePress adds that prefix to *some* links and not others. This asymmetry is the most common source of 404s on a Pages deployment, and the dead-link checker does not catch it.
+
+| Where the link is written | What adds `base` | What to write |
+|---|---|---|
+| Markdown link or image — `[a](/guide/foo)` | VitePress, at build time | Path WITHOUT the base |
+| Vue component prop resolved through `withBase()` | The component | Path WITHOUT the base |
+| Raw HTML in a markdown page — `<a href>`, `<iframe src>` | Nothing | Path WITH the base |
+| HTML a generator writes into `public/` | Nothing | Path WITH the base |
+
+The same asset therefore needs two different spellings depending on where it is referenced. A generator that emits both markdown and raw HTML must hold one base constant and derive both forms from it — sharing a single prefix string across both produces `/repo-name/repo-name/...`, which is a well-formed link to a file that does not exist.
+
+Read the component before assuming which rule applies: a prop passed through `withBase()` follows the markdown rule, while one interpolated straight into an attribute follows the raw-HTML rule.
+
+Prefer relative markdown links (`./sibling`, `../guide/foo`) between content pages. They are base-independent and cannot acquire this bug.
+
+## 8. Dev Server and Build
 
 ```json
 {
@@ -211,13 +228,13 @@ npm run docs:build    # Static build → docs/.vitepress/dist/
 npm run docs:preview  # Serve built site locally
 ```
 
-## 8. Common Gotchas
+## 9. Common Gotchas
 
 **Vue 3 peer dep conflict** -- VitePress requires Vue 3. If the host app uses Vue 2, keep a separate `package.json` inside `docs/` and install VitePress there. Do NOT hoist into root `node_modules`.
 
 **Base path** -- Set `base: '/repo-name/'` for GitHub Pages project sites. Omit or use `'/'` for custom domains.
 
-**Dead links break build** -- VitePress fails on dead internal links. Fix them or set `ignoreDeadLinks: true`.
+**Dead links break build, but only markdown-to-markdown ones** -- VitePress fails on dead internal links between content pages. It does not check links to `public/` assets, links written in raw HTML, or whether a base-prefixed path exists at all. Build the site and crawl the output to catch those. Fix a broken link rather than reaching for `ignoreDeadLinks: true`, which hides the failure instead.
 
 **Sidebar link format** -- Must start with `/`, no `.md` or `.html` extension, must match file path relative to docs root exactly.
 

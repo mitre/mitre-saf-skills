@@ -24,6 +24,18 @@ license: Apache-2.0
 
 **The rule:** If you haven't run `Read` on the source file in this conversation, you cannot write documentation about it. "I remember what it does" is not sufficient — code changes between sessions. Documentation written from memory will be wrong, and wrong docs are worse than no docs.
 
+## MANDATORY: Every Link Must Resolve
+
+**A page is not finished until every link on it resolves.** Writing documentation includes verifying its links — a 404 in published docs costs more reader trust than the page earned.
+
+- **Check the links you wrote**, anchors included. A heading you renamed breaks every `#anchor` aimed at it.
+- **Check the links you broke.** Moving or renaming a page breaks inbound links from pages you never opened. Grep for the old path before you call the work done.
+- **Run the project's link check if it has one** — `mkdocs build --strict`, `sphinx-build -b linkcheck`, or a repo-specific lint step. If the project has none and ships more than a handful of pages, propose adding one. A gate that fails the build is the only thing that keeps links working after you leave.
+- **Verify the built output, not just the source.** Most dead-link checkers follow markdown-to-markdown links and nothing else: links to static assets, links written in raw HTML, and links assembled by a generator script are invisible to them. A link that is well formed but points at a path that does not exist is not a dead link to the checker — it is a 404 to the reader.
+- **Never silence the checker to get a green build.** `ignoreDeadLinks: true` and its equivalents hide the failure rather than fix it. Fix the link or remove it.
+
+**The rule:** a link you did not verify is a guess with a URL around it. Check it, or do not publish it.
+
 ## Step 1: Detect Documentation System
 
 Check the project for these markers. First match wins.
@@ -90,7 +102,7 @@ These docs typically change together:
 - ATX headings (`##` not underline style)
 - Fenced code blocks with language tags (```bash, ```ruby, ```yaml)
 - Tables for structured reference data
-- Relative links between docs pages (not absolute URLs to the deployed site)
+- Relative links between docs pages (not absolute URLs to the deployed site), each one verified to resolve
 - No trailing whitespace
 - Single blank line between sections
 
