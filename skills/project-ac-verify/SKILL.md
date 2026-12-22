@@ -1,7 +1,7 @@
 ---
 name: project-ac-verify
-description: Independent review of card acceptance criteria before close. REQUIRED before every bd close. Creates a bd gate on card start, resolves it only when all ACs pass independent review against the code diff AND the referenced design doc section.
-compatibility: Requires beads CLI (bd)
+description: Independent review of card acceptance criteria before close. REQUIRED before every close of a FULL-mode card — beads (bd close) or GitHub Issues (gh issue close); tdd:lite cards close on self-verified evidence instead, and this skill asks for confirmation before reviewing one. Creates a close gate on card start (bd gate, or gate:ac-verify label on GitHub), resolves it only when all ACs pass independent review against the code diff AND the referenced design doc section.
+compatibility: Requires beads CLI (bd) for beads cards, or GitHub CLI (gh) for GitHub cards
 license: Apache-2.0
 ---
 
@@ -9,12 +9,26 @@ license: Apache-2.0
 
 **An independent review verifies every acceptance criterion against the actual code diff and the referenced design document before a card can be closed.**
 
+**Card substrate:** works on beads cards (bd-shaped IDs) and GitHub Issue cards
+(`owner/repo#N` / issue URL / `#N` in a repo clone). The verification process below is
+identical for both; the gate mechanics differ — bd commands shown here, GitHub label
+mechanics (`gate:ac-verify` + the reopen-enforcement Action) in
+**`references/github-substrate.md`**.
+
+**Card stack:** the mechanism is also identical when the card's diff is PROSE rather than
+code (documentation and AI-research-writing projects). What the reviewer checks against a
+document diff — exact-phrasing ACs, content-move arrival, trivially-green grep gates,
+unfalsifiable hedges, the change-list-as-ADR analogue — is in
+**`references/document-mode.md`**. Prose has no compiler, so this gate matters MORE on
+document cards, not less.
+
 This skill exists because in a prior incident, cards were closed with incomplete ACs — XLSX substituted with TSV, YAML skipped entirely, tests that asserted `typeof === 'function'` instead of verifying behavior. The implementing agent self-assessed "done" and was wrong. An independent reviewer would have caught every one of these.
 
 ## When to Use
 
-- **MANDATORY before every `bd close`** — no exceptions
-- Invoked automatically by project-tdd and project-card workflows
+- **MANDATORY before every `bd close` of a FULL-mode card** — no exceptions
+- **Lite-mode cards** (`tdd:lite` label on the card or its epic, or `/project-tdd lite`) close on self-verified evidence instead — running this skill on one is optional extra assurance, and Step 0 below asks before proceeding
+- Invoked automatically by project-tdd and project-card workflows (full mode)
 - Can be invoked standalone: `/project-ac-verify <card-id>`
 
 ## The Gate Lifecycle
@@ -30,7 +44,7 @@ bd gate create --blocks <card-id> --type=human \
 
 This blocks `bd close <card-id>` until the gate is resolved. The gate is visible in `bd show <card-id>`.
 
-**If you forget to create the gate at card start, create it before running this skill.** The skill checks for an open gate and creates one if missing.
+**If you forget to create the gate at card start, create it before running this skill.** The skill checks for an open gate and creates one if missing — **full-mode cards only; never auto-create a gate on a `tdd:lite` card** (lite cards have no close-blocking gate by design; see project-tdd "Mode Selection").
 
 ### 2. Verification (when implementation is complete)
 
@@ -39,6 +53,21 @@ Run `/project-ac-verify <card-id>` after:
 - Build passes
 - Live testing done (if applicable)
 - You believe all ACs are met
+
+**Evidence ordering — notes BEFORE artifact, always.** Where the canonical prompt
+generator (`ac-review-prompt.sh`) is in use, the review artifact embeds the card's
+notes and binds them by hash — the notes FREEZE at generation time. The mandatory
+sequence is therefore:
+
+1. Run ALL verification at the final tree (full suites, lint, live tests)
+2. Append that evidence to card notes (`bd update --append-notes`)
+3. ONLY THEN generate the review artifact and spawn the reviewer
+
+Evidence produced after generation is invisible to the reviewer and FAILs as
+missing; appending notes mid-review invalidates the verdict (the gate's staleness
+re-derivation denies it — correct behavior, but it costs a full round). Incident
+2026-08-10: a round-2 FAIL was pure evidence-timing — the suites were green but ran
+after the hashes froze, so the reviewer could not see them.
 
 ### 3. Gate Resolution (only on PASS)
 
@@ -53,6 +82,24 @@ If any AC fails:
 - Fix the issues and re-run `/project-ac-verify`
 
 ## The Verification Process
+
+### Step 0: Lite-Mode Check — "hey, should I really do this?"
+
+Before anything else, check the card AND its parent epic for the `tdd:lite` label:
+
+```bash
+bd label list <card-id>
+bd label list <epic-id>
+```
+
+If either carries `tdd:lite`, this card is on the lite path, which closes on self-verified evidence and normally skips independent review (project-tdd "Mode Selection"). Do not proceed silently — ask the user:
+
+> This card is `tdd:lite` — independent review is normally skipped in lite mode. Run it anyway?
+
+- **Yes** → proceed with Steps 1–5 (extra assurance is always allowed)
+- **No** → stop; the close path is the lite protocol (Gate 21 self-verification + one consolidated evidence note)
+
+**Guardrail exception:** if the card matches project-tdd's hard guardrail (release/rollout/publish, outward-facing actions, security-sensitive changes, production-app repo), state the match and run the review WITHOUT asking — guardrail cards are full-mode regardless of label.
 
 ### Step 1: Gather Context
 
@@ -69,6 +116,10 @@ From the card description, extract:
 - **Design doc reference** (e.g., "Design doc: docs/adr-001... §5.3")
 - **Files** section (Create/Modify/Test paths)
 - **Verification command**
+- **ALL card notes** — the reviewer's prompt depends on them: Gate 11 disclosed-fix
+  exceptions, pre-applied out-of-band work, and live-test evidence live in notes, not
+  the description. A review that skips notes will wrongly FAIL disclosed deltas and
+  wrongly PASS undone work that a note says was deferred.
 
 ### Step 2: Read the Design Doc Section
 
@@ -111,6 +162,9 @@ ambiguous.
 ## Anti-Patterns
 <paste anti-patterns section>
 
+## Card Notes (execution history — disclosures, evidence, pre-applied work)
+<paste ALL card notes>
+
 ## Design Document Requirements
 <paste the referenced ADR/design doc section>
 
@@ -134,7 +188,14 @@ For EACH acceptance criterion, respond with:
 
 Then check:
 - **Anti-pattern violations**: List any anti-pattern from the card that 
-  the diff violates. Cite the specific line.
+  the diff violates. Cite the specific line. EXCEPTION 
+  (2026-07-27): a DISCLOSED you-find-it-you-fix-it fix is NEVER an 
+  anti-pattern violation — card locks ("do not change X", byte-locks) 
+  constrain the card's INTENDED change, not found bugs. If the card 
+  notes disclose a found bug fixed under Gate 11 (with evidence, and 
+  regenerated golden fixtures where applicable), verify the disclosure 
+  and evidence instead of failing the lock. An UNDISCLOSED deviation 
+  from a card lock remains a violation.
 - **Design doc gaps**: List any requirement in the design doc section 
   that the implementation does NOT cover. Be specific — quote the 
   requirement and state what's missing in the diff.
@@ -153,6 +214,52 @@ FAIL — list every failing item
 - `schema` option with structured output (pass/fail per AC + overall verdict)
 - No file editing permissions — read-only review
 - Bounded: one focused task, no exploration
+- **`effort: 'medium'` — the DEFAULT for this review, set EXPLICITLY on every
+  spawn (2026-08-12).** Never omit it: an omitted effort inherits the
+  session's, which is higher than this task needs. AC verification is
+  read-and-compare — the criteria, the diff and the design-doc section are all
+  handed to the reviewer; it is not deriving anything novel. Raise to `'high'`
+  only for a genuinely judgment-heavy card (security-sensitive, or an AC that
+  turns on subtle behavioral equivalence), and say why in the same breath.
+- **`model: 'opus'` set explicitly** — spawned work never runs on the metered
+  flagship tier (2026-08-09). Omitting the model inherits the parent's,
+  which is the failure mode.
+- **`agentType: 'ac-reviewer'` — REQUIRED, never `general-purpose`.** The
+  definition lives at `~/.claude/agents/ac-reviewer.md` and allows exactly
+  Read, Grep, Glob, Bash and Write. `general-purpose` is declared `Tools: *`,
+  so every tool schema the session has loaded — GitHub, Playwright, Chrome,
+  SonarQube, GitGuardian, Context7, ~200 definitions — is injected into the
+  system prompt and re-sent on every turn of the agent's loop.
+
+**Cost is baseline × turns, and the baseline dominates (measured 2026-08-12,
+on one card):** the artifacts were lean — 14 KB of criteria and 51 KB of
+diff, ~16k tokens combined — yet the run cost ~184k over 37 tool calls, and
+~70k was spent before the reviewer read anything. That head start is tool
+schemas, not review content. Fix the baseline first (`agentType`), then the
+turn count (`effort`, and the "spend your turns where they matter" guidance in
+the agent definition). Effort alone was tried first and was the weaker lever.
+
+**Never respond to an expensive review by trimming the artifact.** A curated
+artifact is the precise failure this gate exists to prevent — the generator
+must not choose what the reviewer sees. Cut spawn configuration, never
+evidence.
+
+**Spawn lifecycle — NAMELESS, one-shot (2026-08-10, root cause found live):**
+- Spawn the reviewer **without a `name` parameter**. A named spawn becomes a persistent
+  `in_process_teammate` that writes its verdict and then parks "idle: available" forever —
+  no completion, no report delivery, teardown by hand (observed on four reviewer runs
+  across two sessions; one ran 50+ minutes past its verdict write). A nameless spawn is a
+  one-shot background subagent: it completes, its report arrives automatically as the
+  completion notification, and it terminates itself. No addressability is lost that
+  matters — the verdict rides the disk artifact and the report rides the notification.
+- The disk verdict artifact (`~/.claude/state/ac-review/<card>.verdict.json` +
+  `.verdicts.log`) is the GATE's verification channel and the insurance copy — the gate
+  re-derives hashes against it at resolve time regardless of how the report arrived. If a
+  reviewer ever idles without completing (e.g. a named spawn slipped through), collect the
+  verdict from disk rather than waiting or poking.
+- Fallback teardown for a lingering agent: `shutdown_request` first, then **`TaskStop` by
+  name** — and note `ListAgents` does NOT show in-process reviewers, so absence there is
+  NOT evidence of termination; the user's pane is ground truth.
 
 ### Step 5: Process the Result
 
