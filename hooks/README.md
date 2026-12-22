@@ -163,6 +163,55 @@ it and comparing on collapsed whitespace. Passing the prompt *by file reference*
 is denied too, which is not over-strictness: indirection is indistinguishable
 from substitution at the point of the check.
 
+### ac_review_run.py
+
+Runs the **cross-family** reviewer of a full-mode card: a reviewer from another model
+family beside the fresh Claude subagent (design:
+[docs/cross-family-ac-review-design.md](../docs/cross-family-ac-review-design.md)).
+It generates the canonical prompt itself with `ac-review-prompt.sh`, runs the first
+usable reviewer CLI in the configured order **read-only** with the verdict schema
+(`ac-review-verdict.schema.json`) enforced, and **writes the verdict itself** from the
+CLI's structured output — the maker never writes or relays it. `--list` prints whether
+each known reviewer is installed, logged in **with the subscription** (Codex: "Logged in
+using ChatGPT"; an API-key login does not count) and has quota (agy: a Gemini line with
+quota left). API-key variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`,
+`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`) are removed from the reviewer's environment.
+
+| Reviewer | How it runs read-only |
+|---|---|
+| Codex | `codex exec --sandbox read-only --ephemeral -C <repo> --output-schema … -o …`, stdin closed (otherwise it waits for input) |
+| agy | Runs from a fresh, empty temporary folder (`ac-review-agy-*`, outside the repository and outside `~/.claude/state/ac-review`, so none of the script's own files are writable to it; if `TMPDIR` would put it inside a read-only folder the run is refused), with `--sandbox --mode auto --settings <profile>`. The profile grants `read_file` on the repository, `~/.claude/state/ac-review` and the repository's git folders (for a worktree, the shared one too), which agy's sandbox mounts **read-only**; it denies `write_file(*)`, and allows a fixed list of read-only commands while denying interpreters, shells and writers. Probed on a throwaway repository on 2026-12-21: `touch`, redirects, `git config` and `git add` in the repository failed with "Operation not permitted", agy's file tool was refused, and every file was byte-identical afterwards. Pinned to a Gemini model (`AC_AGY_MODEL`); a Claude model is refused. In auto mode a command that matches no rule runs inside the sandbox (no network); plan mode ended headless runs at such a command with no answer. Remaining risk: the agy documentation says auto mode may run a command it judges safe outside the sandbox; none did in the probes, and the deny list is the second line of defence. |
+
+Every git command the script runs turns off fsmonitor and hooks (`-c core.fsmonitor=false
+-c core.hooksPath=/dev/null`), and `git diff` runs with `--no-ext-diff --no-textconv`.
+
+Configuration is by environment only, never per call: `AC_REVIEWERS` (order, default
+`codex,agy`), `AC_AGY_MODEL`, `AC_REVIEW_TIMEOUT` (a positive whole number of seconds;
+anything else is refused). At the time limit the reviewer's whole process group is
+stopped. Python standard library only; the macOS system Python (3.9) runs it. The script
+itself calls neither `jq` nor `timeout`; `ac-review-prompt.sh`, which it runs, needs `jq`.
+Every round of a card uses the
+reviewer of its first round, recorded in `<card>.xfamily.reviewer` at the first attempt
+(whether or not that round ends with a verdict); if that reviewer is not usable, the
+script refuses rather than switch, so an earlier FAIL can never be replaced by
+`cross_family: none`. A reviewer that is out of quota, logged out or misconfigured (for
+example a renamed model) fails the run and records no verdict; the card waits until that
+reviewer works again. Clearing a card's reviewer lock is a human decision, never the
+maker's. Helper commands (`codex login status`, `agy usage`, `--version`) get the review's time
+limit capped at 60 seconds; one that hangs is stopped with its process group, and the
+reviewer counts as "not responding" or the run exits 2. Only one review of a card runs at a time: a second one started meanwhile
+exits 2 at once ("another review of <card> is running") and records nothing. The agy model is checked on the reviewer actually run. Everything lives in `~/.claude/state/ac-review`, where
+`ac-review-prompt.sh` writes the artifacts: the verdict `<card>.xfamily.verdict.json`
+(reviewer, CLI version, model, the detection results, both artifact hashes; published atomically:
+written beside it, then renamed over it), one tab-separated line per round
+in `<card>.xfamily.verdicts.log` (verdict, diff hash, reviewer, criteria hash, CLI
+version, model), the raw CLI output, and the last run's working files in
+`<card>.xfamily.work/`. An answer that is empty, not JSON, against the schema (checked
+by the script too, nested items included) or carries the wrong hashes, a timeout, or
+any change to the tree snapshot during the run (git status, the content of tracked
+changes and of untracked files) records no verdict and exits 2. With no usable reviewer it records `cross_family: none` and exits 3. Subscription
+CLIs only; the reviewer is never run through PAL `clink`.
+
 ### ac-gate-tiered.sh
 
 The gate itself, on `bd gate resolve`. **Tier 2** allows self-resolution only when
@@ -355,5 +404,6 @@ citation. Nothing is written inside any repository.
 
 ## Requirements
 
-`bash`, `git`, `jq`, `perl`. All are present by default on macOS and on common
+`bash`, `git`, `jq`, `perl`, and `python3` for `ac_review_run.py` (the macOS system
+Python 3.9 is enough). All are present by default on macOS and on common
 Linux images.

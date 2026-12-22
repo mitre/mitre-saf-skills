@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AC review verdict",
+  "description": "The structured verdict a cross-family reviewer returns for one card (project-ac-verify). Every object closes additionalProperties and lists all its properties as required, as strict structured-output modes need.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "card_id",
+    "overall_verdict",
+    "criteria_sha256",
+    "diff_sha256",
+    "ac_results",
+    "anti_pattern_violations",
+    "design_doc_gaps",
+    "type_safety_issues",
+    "weak_tests"
+  ],
+  "properties": {
+    "card_id": {"type": "string"},
+    "overall_verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+    "criteria_sha256": {"type": "string"},
+    "diff_sha256": {"type": "string"},
+    "ac_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion", "verdict", "evidence"],
+        "properties": {
+          "criterion": {"type": "string"},
+          "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+          "evidence": {"type": "string"}
+        }
+      }
+    },
+    "anti_pattern_violations": {"type": "array", "items": {"type": "string"}},
+    "design_doc_gaps": {"type": "array", "items": {"type": "string"}},
+    "type_safety_issues": {"type": "array", "items": {"type": "string"}},
+    "weak_tests": {"type": "array", "items": {"type": "string"}}
+  }
+}

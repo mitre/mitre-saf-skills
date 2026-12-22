@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""ac_review_run.py — run the cross-family AC reviewer read-only and write its verdict.
+
+Design: docs/cross-family-ac-review-design.md (approved 2026-12-17). A full-mode card
+gets two independent reviewers: the fresh Claude subagent (spawned by the skill, as
+before) and one reviewer from another model family, run by this script. The script,
+not the maker and not the reviewer, writes the cross-family verdict: it generates the
+canonical prompt itself, runs the reviewer CLI read-only with the verdict schema
+enforced, and records what the CLI returned.
+
+  ac_review_run.py --list       print whether each known reviewer is usable
+  ac_review_run.py <card-id>    review the card with the first usable reviewer
+
+The reviewer is chosen by configuration only, never per call (no reviewer shopping):
+  AC_REVIEWERS        order, comma-separated; default "codex,agy"
+  AC_AGY_MODEL        the Gemini model agy runs; default "Gemini Neon (Medium)".
+                      agy also offers Claude models, which are the maker's family:
+                      anything not starting with "Gemini " is refused.
+  AC_REVIEW_TIMEOUT   seconds the reviewer may take; default 1800
+
+Writes <card>.xfamily.verdict.json, appends one tab-separated line (verdict, diff
+hash, reviewer, criteria hash, CLI version, model) to <card>.xfamily.verdicts.log,
+and keeps the CLI's raw output as <card>.xfamily.raw.<timestamp>.log, all in
+~/.claude/state/ac-review, where ac-review-prompt.sh writes the artifacts.
+
+Every round of a card uses the reviewer of its first round: if that reviewer is not
+usable now, the script refuses rather than switch to another.
+
+Exit status: 0 PASS · 1 FAIL · 2 error (nothing written as PASS) · 3 no usable
+reviewer (a verdict with cross_family "none" is written).
+
+Subscription CLIs only. No API-key model is a reviewer. The reviewer is never run
+through PAL clink: clink caps a response at 20,000 characters and its answer would
+reach the gate only through the maker.
+
+Python standard library only; runs under the macOS system Python (3.9).
+"""
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from typing import Dict, Iterator, List, NamedTuple, NoReturn, Optional, Tuple
+
+NAME = "ac_review_run.py"
+HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+GENERATOR = os.path.join(HOOK_DIR, "ac-review-prompt.sh")
+SCHEMA = os.path.join(HOOK_DIR, "ac-review-verdict.schema.json")
+# The same folder ac-review-prompt.sh writes its artifacts to.
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".claude", "state", "ac-review")
+KNOWN_REVIEWERS = ("codex", "agy")
+# API-key variables never reach a reviewer: the reviewers run on the subscription.
+API_KEY_VARIABLES = ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                     "ANTHROPIC_API_KEY")
+
+# The commands agy may run during a review: read-only inspection only. agy runs in
+# auto mode, from a fresh empty temporary folder, with the repository and the review files
+# granted only as read_file paths, which its sandbox mounts read-only (probed 2026-12-21:
+# touch, redirects, git config and git add in the repository all failed, and every file
+# was byte-identical afterwards). A command outside these lists runs inside that sandbox
+# (no network). In plan mode headless agy ended the whole run at such a command, which is
+# why auto mode is used (Aaron, 2026-12-17). The lists are a second line of defence: the
+# agy documentation says auto mode may run a command it judges safe outside the sandbox,
+# and none did in the probes. agy matches a rule by token prefix, so nothing here may be a
+# prefix of a command that can write: sed and awk (-i, redirects), find (-delete, -exec),
+# sort (-o), uniq (an output argument), tee, cp, mv, rm, interpreters and shells are
+# deliberately absent, and so are commands that write or run another program through a
+# flag: file (-C), rg (--pre), git grep (-O), git branch (-D). git diff, git log and
+# git show accept --output=<file>; inside the sandbox that write is refused.
+AGY_ALLOWED_COMMANDS = (
+    "shasum", "sha256sum", "cat", "head", "tail", "wc", "ls", "stat", "diff", "cmp", "grep",
+    "jq", "nl", "true", "test", "readlink", "realpath", "basename", "dirname", "shellcheck",
+    "git diff", "git show", "git log", "git status", "git ls-files", "git rev-parse",
+    "git cat-file", "git blame",
+)
+# Commands a reviewer tends to reach for that must not run. A command matching a deny
+# rule is refused with an error the reviewer sees and the run continues (the second
+# live review on 2026-12-17 reached for a `node -e` one-liner).
+AGY_DENIED_COMMANDS = (
+    "node", "npm", "npx", "python", "python3", "perl", "ruby", "bash", "sh", "zsh", "env",
+    "xargs", "awk", "sed", "find", "sort", "uniq", "tee", "cp", "mv", "rm", "touch", "mkdir",
+    "chmod", "ln", "dd", "curl", "wget", "make", "go", "cargo",
+    "git branch", "git checkout", "git switch", "git reset", "git commit", "git add",
+    "git stash", "git restore", "git clean", "git grep", "rg", "file",
+)
+
+# The verdict fields the reviewer must return, exactly (ac-review-verdict.schema.json).
+ANSWER_FIELDS = ("ac_results", "anti_pattern_violations", "card_id", "criteria_sha256",
+                 "design_doc_gaps", "diff_sha256", "overall_verdict", "type_safety_issues",
+                 "weak_tests")
+STRING_FIELDS = ("card_id", "criteria_sha256", "diff_sha256")
+STRING_LIST_FIELDS = ("anti_pattern_violations", "design_doc_gaps", "type_safety_issues",
+                      "weak_tests")
+AC_RESULT_FIELDS = ("criterion", "evidence", "verdict")
+VERDICTS = ("PASS", "FAIL")
+
+# Every git command the script runs: no fsmonitor command and no hooks, whatever the
+# repository's configuration says.
+GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
+class ReviewError(Exception):
+    """A condition that ends the run with exit status 2 and records no verdict."""
+
+
+class Config(NamedTuple):
+    """The configuration a run reads from the environment."""
+    order: List[str]
+    timeout: int
+    agy_model: str
+
+
+class Outcome(NamedTuple):
+    """What a reviewer CLI run produced."""
+    code: Optional[int]  # None: the reviewer ran past the time limit
+    version: str
+    model: str
+    problem: Optional[str]  # why there is no answer, when the output shows it
+
+
+def die(message: str) -> NoReturn:
+    """Raise the error that ends the run with exit 2, naming the cause."""
+    raise ReviewError(message)
+
+
+def sha256_file(path: str) -> str:
+    """The hex sha256 of a file's content."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def helper_timeout() -> int:
+    """Seconds a helper command (login, usage, --version, rev-parse) may take.
+
+    The review's own limit, capped at 60: a helper that hangs must not hold the run.
+    """
+    text = os.environ.get("AC_REVIEW_TIMEOUT", "1800")
+    return min(60, int(text)) if re.fullmatch(r"[0-9]+", text) and int(text) > 0 else 60
+
+
+def output_of(command: List[str], merge_stderr: bool) -> Tuple[Optional[int], str]:
+    """Run a helper command with stdin closed; return its exit status and its output.
+
+    With merge_stderr the output holds stdout and stderr together; otherwise stderr is
+    discarded. A command still running at helper_timeout() is stopped with its whole
+    process group, and the status is None.
+    """
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+                          start_new_session=True) as proc:
+        try:
+            out, _ = proc.communicate(timeout=helper_timeout())
+        except subprocess.TimeoutExpired:
+            kill_group(proc.pid)
+            proc.communicate()
+            return None, ""
+        kill_group(proc.pid)
+        return proc.returncode, out.decode("utf-8", "replace")
+
+
+def codex_status() -> str:
+    """Usable only when Codex is logged in with ChatGPT; an API-key login is a paid API."""
+    code, report = output_of(["codex", "login", "status"], merge_stderr=True)
+    if code is None:
+        return "not responding"
+    if code != 0:
+        return "not logged in"
+    if "Logged in using ChatGPT" in report:
+        return "usable"
+    return "not logged in with a subscription"
+
+
+def agy_status() -> str:
+    """Usable only when agy reports Gemini quota left.
+
+    Each Gemini line of `agy usage` names a limit and its remaining percentage
+    ("Gemini Models<TAB>Weekly Limit Remaining<TAB>99%<TAB><reset time>"). Usable means at
+    least one Gemini line, every Gemini line showing a percentage, and none at 0%; a line
+    with no percentage is no proof of quota.
+    """
+    code, report = output_of(["agy", "usage"], merge_stderr=False)
+    if code is None:
+        return "not responding"
+    if code != 0:
+        return "not logged in"
+    gemini = [line for line in report.splitlines() if line.startswith("Gemini")]
+    remaining = [re.search(r"\t(\d+)%(?:\t|$)", line) for line in gemini]
+    if not gemini or not all(remaining) or any(m.group(1) == "0" for m in remaining if m):
+        return "no quota"
+    return "usable"
+
+
+def status_of(name: str) -> str:
+    """usable | not installed | not logged in | not logged in with a subscription | no quota
+    | not responding (the check itself ran past the helper time limit)."""
+    if name not in KNOWN_REVIEWERS:
+        raise ValueError(f"unknown reviewer: {name}")
+    if shutil.which(name) is None:
+        return "not installed"
+    return codex_status() if name == "codex" else agy_status()
+
+
+def reviewer_environment() -> Dict[str, str]:
+    """The caller's environment without any API-key variable."""
+    return {key: value for key, value in os.environ.items() if key not in API_KEY_VARIABLES}
+
+
+def git_bytes(root: str, *args: str) -> bytes:
+    """A git command's stdout as bytes; a failing git command is an error."""
+    proc = subprocess.run([*GIT, "-C", root, *args], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0:
+        die(f"git {' '.join(args)} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout
+
+
+def tree_snapshot(root: str) -> bytes:
+    """What the reviewer must leave as it was.
+
+    git status, the content of every tracked change, and the content of every untracked
+    file. git status alone misses a second edit to a file that was already modified or
+    untracked.
+    """
+    parts = [git_bytes(root, "status", "--porcelain", "--untracked-files=all"),
+             hashlib.sha256(git_bytes(root, "diff", "--no-ext-diff", "--no-textconv", "HEAD",
+                                      "--binary")).hexdigest().encode()]
+    untracked = git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z")
+    for name in untracked.split(b"\0"):
+        if name:
+            path = os.fsdecode(os.path.join(os.fsencode(root), name))
+            parts.append(sha256_file(path).encode() + b" " + name)
+    return b"\n".join(parts)
+
+
+def git_dirs(root: str) -> List[str]:
+    """The repository's git folder and, for a worktree, the shared one (absolute paths)."""
+    lines = git_bytes(root, "rev-parse", "--git-dir", "--git-common-dir").decode().splitlines()
+    found: List[str] = []
+    for line in lines:
+        path = os.path.realpath(os.path.join(root, line))
+        if path not in found:
+            found.append(path)
+    return found
+
+
+def readable_paths(root: str) -> List[str]:
+    """The folders agy may read, all mounted read-only by its sandbox.
+
+    The repository, the state folder and the repository's git folders (probed 2026-12-21:
+    touch, redirects, git config and git add in the repository all failed).
+    """
+    readable: List[str] = []
+    for path in [root, STATE_DIR, *git_dirs(root)]:
+        real = os.path.realpath(path)
+        if real not in readable:
+            readable.append(real)
+    return readable
+
+
+def kill_group(pgid: int) -> None:
+    """KILL every process left in a process group; an empty group is not an error."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_group(proc: "subprocess.Popen[bytes]") -> None:
+    """Stop the reviewer's whole process group.
+
+    TERM first, a grace period of up to five seconds for the CLI to exit, then KILL to
+    the group whatever the CLI did, so no child that ignores TERM outlives the run.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    kill_group(proc.pid)
+    proc.wait()
+
+
+def run_reviewer(command: List[str], cwd: str, raw_path: str, timeout: int) -> Optional[int]:
+    """Run the reviewer CLI with stdin closed and its output in raw_path.
+
+    Returns the exit status, or None when it ran past the time limit. The CLI runs in its
+    own process group, and on time-out the whole group is stopped, as timeout(1) does.
+    """
+    with open(raw_path, "wb") as raw, \
+            subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=raw,
+                             stderr=subprocess.STDOUT, env=reviewer_environment(),
+                             start_new_session=True) as proc:
+        try:
+            code: Optional[int] = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_group(proc)
+            return None
+        # Whatever the CLI left running in its group must not write after the checks.
+        kill_group(proc.pid)
+        return code
+
+
+def first_line(command: List[str]) -> str:
+    """The first line a command prints on stdout when it succeeds, or an empty string.
+
+    A command that fails or hangs gives nothing, so its diagnostic is never recorded as
+    a value.
+    """
+    code, out = output_of(command, merge_stderr=False)
+    lines = out.splitlines()
+    return lines[0] if code == 0 and lines else ""
+
+
+def schema_problems(answer: object) -> Iterator[str]:
+    """Every way the answer breaks the verdict schema; nothing when it matches.
+
+    Every field, its type, the items of ac_results, and no field the schema does not name.
+    The CLIs enforce the schema too; this is the script's own check of what it records.
+    """
+    if not isinstance(answer, dict):
+        yield "the answer is not a JSON object"
+        return
+    if sorted(answer) != sorted(ANSWER_FIELDS):
+        yield f"fields {sorted(answer)} are not {sorted(ANSWER_FIELDS)}"
+        return
+    for field in STRING_FIELDS:
+        if not isinstance(answer[field], str):
+            yield f"{field} is not a string"
+    if answer["overall_verdict"] not in VERDICTS:
+        yield "overall_verdict is not PASS or FAIL"
+    for field in STRING_LIST_FIELDS:
+        value = answer[field]
+        if not isinstance(value, list) or not all(isinstance(entry, str) for entry in value):
+            yield f"{field} is not a list of strings"
+    results = answer["ac_results"]
+    if not isinstance(results, list):
+        yield "ac_results is not a list"
+        return
+    for index, item in enumerate(results):
+        if not isinstance(item, dict) or sorted(item) != sorted(AC_RESULT_FIELDS):
+            yield f"ac_results[{index}] does not have exactly {list(AC_RESULT_FIELDS)}"
+        elif not all(isinstance(item[key], str) for key in ("criterion", "evidence")):
+            yield f"ac_results[{index}] criterion or evidence is not a string"
+        elif item["verdict"] not in VERDICTS:
+            yield f"ac_results[{index}] verdict is not PASS or FAIL"
+
+
+def codex_model(raw_path: str) -> str:
+    """The model codex names in its session log ("model: <name>"), or an empty string."""
+    with open(raw_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            match = re.match(r"model:\s*(.*)", line)
+            if match:
+                return match.group(1).strip()
+    return ""
+
+
+def agy_answer(raw_path: str, answer: str) -> Optional[str]:
+    """Take agy's structured answer out of its JSON envelope into the answer file.
+
+    agy prints its envelope as the last line beginning with "{", sometimes after a
+    diagnostic line. The envelope is decoded strictly: bytes that are not UTF-8 are a
+    malformed answer, never replaced. Returns why there is no answer, or None when the
+    answer was written.
+    """
+    with open(raw_path, "rb") as handle:
+        candidates = [line for line in handle.read().splitlines() if line.startswith(b"{")]
+    if not candidates:
+        return "agy's output has no JSON envelope"
+    try:
+        text = candidates[-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return "agy's JSON envelope is not valid UTF-8"
+    try:
+        envelope = json.loads(text)
+    except ValueError:
+        envelope = None
+    if not isinstance(envelope, dict):
+        return "agy's output has no JSON envelope"
+    structured = envelope.get("structured_output")
+    if envelope.get("status") != "SUCCESS" or not isinstance(structured, dict):
+        return (f"agy's JSON envelope carries no structured answer (status "
+                f"{envelope.get('status', 'none')})")
+    with open(answer, "w", encoding="utf-8") as handle:
+        json.dump(structured, handle)
+    return None
+
+
+def verdict_text(verdict: Dict[str, object]) -> str:
+    """The verdict file's text: sorted keys, two-space indent."""
+    return json.dumps(verdict, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+class Run:
+    """One review of one card: its paths, its artifacts and the reviewer chosen."""
+
+    def __init__(self, card: str, config: Config) -> None:
+        self.card = card
+        self.config = config
+        self.safe = re.sub(r"[^A-Za-z0-9._-]", "_", card)
+        self.root = ""
+        self.prompt = b""
+        self.crit_sha = ""
+        self.diff_sha = ""
+
+    def state_path(self, suffix: str) -> str:
+        """A path for this card in the state folder."""
+        return os.path.join(STATE_DIR, f"{self.safe}.{suffix}")
+
+    @property
+    def work(self) -> str:
+        """The last run's working files (prompt, agy settings, answer).
+
+        They stay beside the verdict as evidence; each run overwrites them.
+        """
+        return self.state_path("xfamily.work")
+
+    @property
+    def verdict_file(self) -> str:
+        """The published cross-family verdict."""
+        return self.state_path("xfamily.verdict.json")
+
+    @property
+    def verdict_log(self) -> str:
+        """One tab-separated line per recorded verdict."""
+        return self.state_path("xfamily.verdicts.log")
+
+    @property
+    def lock_file(self) -> str:
+        """The reviewer of this card's first round."""
+        return self.state_path("xfamily.reviewer")
+
+    def prepare(self) -> None:
+        """Find the repository, generate the canonical prompt and hash its artifacts."""
+        code, out = output_of([*GIT, "rev-parse", "--show-toplevel"], merge_stderr=False)
+        if code != 0:
+            die("run this from inside the card's git repository")
+        self.root = out.strip()
+        for path, what in ((GENERATOR, "prompt generator"), (SCHEMA, "verdict schema")):
+            if not os.path.isfile(path):
+                die(f"the {what} is missing: {path}")
+        try:
+            os.makedirs(self.work, exist_ok=True)
+            with open(os.path.join(self.work, "answer.json"), "wb"):
+                pass
+        except OSError as error:
+            die(f"cannot prepare {self.work}: {error}")
+        # The canonical prompt, exactly as the generator prints it, every byte kept.
+        proc = subprocess.run(["bash", GENERATOR, self.card], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if proc.returncode != 0:
+            die(f"the prompt generator failed for {self.card}: "
+                f"{proc.stderr.decode('utf-8', 'replace')}")
+        self.prompt = proc.stdout
+        with open(os.path.join(self.work, "prompt"), "wb") as handle:
+            handle.write(self.prompt)
+        artifacts = (self.state_path("criteria.md"), self.state_path("diff"))
+        if not all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in artifacts):
+            die(f"the generator wrote no artifacts for {self.card} in {STATE_DIR}")
+        self.crit_sha, self.diff_sha = (sha256_file(p) for p in artifacts)
+
+    def previous_reviewer(self) -> str:
+        """The reviewer of this card's earlier rounds, or an empty string."""
+        if os.path.isfile(self.lock_file) and os.path.getsize(self.lock_file) > 0:
+            with open(self.lock_file, encoding="utf-8") as handle:
+                return handle.readline().strip()
+        if os.path.isfile(self.verdict_log) and os.path.getsize(self.verdict_log) > 0:
+            with open(self.verdict_log, encoding="utf-8") as handle:
+                last = handle.read().splitlines()[-1]
+            # The third field; the first rounds wrote space-separated lines.
+            fields = last.split("\t") if "\t" in last else last.split(" ")
+            return fields[2] if len(fields) > 2 else ""
+        return ""
+
+    def choose(self) -> Tuple[str, Dict[str, str]]:
+        """The first usable reviewer in the order (or the earlier rounds' reviewer)."""
+        previous = self.previous_reviewer()
+        if previous:
+            if previous not in KNOWN_REVIEWERS:
+                die(f"{self.lock_file} names an unknown reviewer: '{previous}'")
+            # Checked once: a second check that failed would fall through to "none" and
+            # could replace an earlier FAIL.
+            state = status_of(previous)
+            if state != "usable":
+                die(f"{self.card} was reviewed by {previous} in an earlier round and {previous} "
+                    f"is {state} now; every round uses the same reviewer, so no other reviewer "
+                    "is run")
+            return previous, {previous: state}
+        checked: Dict[str, str] = {}
+        for name in self.config.order:
+            checked[name] = status_of(name)
+            if checked[name] == "usable":
+                return name, checked
+        return "", checked
+
+    def lock(self, reviewer: str) -> None:
+        """Fix this card's reviewer from the first attempt on, verdict or not."""
+        if os.path.isfile(self.lock_file) and os.path.getsize(self.lock_file) > 0:
+            return
+        try:
+            with open(self.lock_file, "w", encoding="utf-8") as handle:
+                handle.write(reviewer + "\n")
+        except OSError as error:
+            die(f"cannot record the reviewer in {self.lock_file}: {error}")
+
+    def write_verdict(self, verdict: Dict[str, object]) -> None:
+        """Publish a verdict atomically: written beside it, then renamed over it.
+
+        os.replace either replaces the file or raises (a folder in its place raises), so a
+        failed publication never leaves an older verdict to be read back as this one.
+        """
+        staged = os.path.join(self.work, "verdict.json")
+        try:
+            with open(staged, "w", encoding="utf-8") as handle:
+                handle.write(verdict_text(verdict))
+            os.replace(staged, self.verdict_file)
+        except OSError as error:
+            die(f"cannot publish the verdict to {self.verdict_file}: {error}")
+
+    def record_none(self, checked: Dict[str, str]) -> int:
+        """No usable reviewer: record cross_family none and return exit status 3."""
+        self.write_verdict({
+            "card_id": self.card, "overall_verdict": "NONE", "cross_family": "none",
+            "criteria_sha256": self.crit_sha, "diff_sha256": self.diff_sha,
+            "reviewers_checked": checked, "written_by": NAME,
+        })
+        print(f"ac-review-run: no cross-family reviewer is usable "
+              f"({json.dumps(checked, separators=(',', ':'))}); recorded cross_family none",
+              file=sys.stderr)
+        return 3
+
+    def codex_command(self, answer: str) -> List[str]:
+        """codex exec: read-only sandbox, ephemeral, schema-bound, answer in a file."""
+        return ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "-C", self.root,
+                "--output-schema", SCHEMA, "-o", answer, os.fsdecode(self.prompt)]
+
+    def agy_command(self, readable: List[str]) -> List[str]:
+        """agy headless: sandbox, auto mode, the review profile, a pinned Gemini model."""
+        settings = os.path.join(self.work, "agy-settings.json")
+        profile = {"permissions": {
+            "allow": [f"read_file({path})" for path in readable]
+                     + [f"command({c})" for c in AGY_ALLOWED_COMMANDS],
+            "deny": ["write_file(*)"] + [f"command({c})" for c in AGY_DENIED_COMMANDS],
+        }}
+        with open(settings, "w", encoding="utf-8") as handle:
+            json.dump(profile, handle, indent=2)
+        return ["agy", "--sandbox", "--mode", "auto", "--settings", settings,
+                "--model", self.config.agy_model, "--output-format", "json",
+                "--json-schema", SCHEMA, "--print-timeout", f"{self.config.timeout}s",
+                "--print=" + os.fsdecode(self.prompt)]
+
+    def invoke(self, reviewer: str, answer: str, raw_path: str) -> Outcome:
+        """Run the chosen reviewer CLI; the answer lands in the answer file."""
+        timeout = self.config.timeout
+        if reviewer == "codex":
+            code = run_reviewer(self.codex_command(answer), self.root, raw_path, timeout)
+            return Outcome(code, first_line(["codex", "--version"]), codex_model(raw_path), None)
+        # agy's workspace is the only folder it may write to, so it is a fresh, empty folder
+        # outside both the repository and the state folder, where the script's own files
+        # (prompt, settings, answer, verdict) live. It is left for the system to clear with
+        # its other temporary folders.
+        scratch = os.path.realpath(tempfile.mkdtemp(prefix="ac-review-agy-"))
+        readable = readable_paths(self.root)
+        for path in readable:
+            if (scratch + os.sep).startswith(path + os.sep):
+                die(f"agy's temporary folder {scratch} is inside {path}, which must stay "
+                    "read-only; set TMPDIR to a folder outside it")
+        code = run_reviewer(self.agy_command(readable), scratch, raw_path, timeout)
+        return Outcome(code, first_line(["agy", "--version"]), self.config.agy_model,
+                       agy_answer(raw_path, answer) if code == 0 else None)
+
+    @contextlib.contextmanager
+    def one_at_a_time(self) -> Iterator[None]:
+        """Hold this card's run lock: a second review of the same card meanwhile exits 2.
+
+        Two overlapping reviews of one card would share the working files and could both
+        decide the reviewer before either records it.
+        """
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            running = open(self.state_path("xfamily.running"), "a", encoding="utf-8")
+        except OSError as error:
+            die(f"cannot take the run lock for {self.card}: {error}")
+        with running:
+            try:
+                fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                die(f"another review of {self.card} is running; nothing recorded by this one")
+            yield
+
+    def review(self) -> int:
+        """Run the review, one per card at a time, and record its verdict."""
+        with self.one_at_a_time():
+            return self.reviewed()
+
+    def reviewed(self) -> int:
+        """Run the review and record its verdict; return the exit status."""
+        self.prepare()
+        reviewer, checked = self.choose()
+        if not reviewer:
+            return self.record_none(checked)
+        if reviewer == "agy" and not self.config.agy_model.startswith("Gemini "):
+            die(f"AC_AGY_MODEL must be a Gemini model, not '{self.config.agy_model}': the "
+                "cross-family reviewer must not share the maker's family")
+        self.lock(reviewer)
+
+        answer = os.path.join(self.work, "answer.json")
+        raw_path = os.path.join(self.work, "raw.log")
+        before = tree_snapshot(self.root)
+        outcome = self.invoke(reviewer, answer, raw_path)
+        kept = self.keep_raw(raw_path)
+
+        if tree_snapshot(self.root) != before:
+            die(f"the reviewer ({reviewer}) changed the working tree; no verdict recorded. "
+                "The tree snapshot before and after differs.")
+        if outcome.code is None:
+            die(f"the reviewer ({reviewer}) timed out after {self.config.timeout}s; "
+                "no verdict recorded")
+        if outcome.code != 0:
+            die(f"the reviewer ({reviewer}) exited {outcome.code}; raw output in {kept}")
+        if outcome.problem:
+            die(f"{outcome.problem}; raw output in {kept}")
+        # A verdict names the CLI version and the model, or it is not recorded.
+        if not outcome.version:
+            die(f"cannot identify the reviewer's ({reviewer}) CLI version: "
+                f"'{reviewer} --version' printed nothing; no verdict recorded")
+        if not outcome.model:
+            die(f"the reviewer's ({reviewer}) output names no model; no verdict recorded; "
+                f"raw output in {kept}")
+        result = self.read_answer(reviewer, answer, kept)
+        result.update({"reviewer": reviewer, "cross_family": reviewer,
+                       "cli_version": outcome.version, "model": outcome.model,
+                       "reviewers_checked": checked, "written_by": NAME, "raw_output": kept})
+        return self.publish(result)
+
+    def keep_raw(self, raw_path: str) -> str:
+        """Copy this round's raw output to its own file beside the verdict; return its path.
+
+        The name carries the time to the second; the file is created exclusively, and a
+        name already taken (another round in the same second) gets a numbered suffix, so
+        no round's transcript is ever overwritten.
+        """
+        stamp = f"{datetime.datetime.now():%Y%m%d%H%M%S}"
+        for attempt in range(1000):
+            suffix = f"-{attempt}" if attempt else ""
+            kept = self.state_path(f"xfamily.raw.{stamp}{suffix}.log")
+            try:
+                with open(raw_path, "rb") as source, open(kept, "xb") as target:
+                    shutil.copyfileobj(source, target)
+                return kept
+            except FileExistsError:
+                continue
+            except OSError as error:
+                die(f"cannot keep the raw output in {STATE_DIR}: {error}")
+        die(f"cannot keep the raw output in {STATE_DIR}: 1000 transcripts share {stamp}")
+
+    def read_answer(self, reviewer: str, answer: str, kept: str) -> Dict[str, object]:
+        """The reviewer's answer, checked against the schema, the card and the hashes."""
+        if not os.path.isfile(answer) or os.path.getsize(answer) == 0:
+            die(f"the reviewer ({reviewer}) gave no answer; raw output in {kept}")
+        try:
+            with open(answer, encoding="utf-8") as handle:
+                parsed = json.load(handle)
+        except (OSError, ValueError):
+            die(f"the reviewer's ({reviewer}) answer is not JSON")
+        problems = list(schema_problems(parsed))
+        if problems:
+            die(f"the reviewer's ({reviewer}) answer does not match the verdict schema: "
+                + "; ".join(problems))
+        if parsed["card_id"] != self.card:
+            die(f"the reviewer's answer names card '{parsed['card_id']}', not {self.card}")
+        if parsed["criteria_sha256"] != self.crit_sha or parsed["diff_sha256"] != self.diff_sha:
+            die("the reviewer's artifact hashes do not match the artifacts it was given; "
+                "no verdict recorded")
+        return parsed
+
+    def publish(self, result: Dict[str, object]) -> int:
+        """Write the verdict and its log line; return 0 for PASS, 1 for FAIL."""
+        verdict = str(result["overall_verdict"])
+        self.write_verdict(result)
+        fields = (verdict, self.diff_sha, str(result["reviewer"]), self.crit_sha,
+                  str(result["cli_version"]), str(result["model"]))
+        try:
+            with open(self.verdict_log, "a", encoding="utf-8") as handle:
+                handle.write("\t".join(fields) + "\n")
+        except OSError as error:
+            # A verdict must never stand without its log line: withdraw it.
+            try:
+                os.remove(self.verdict_file)
+                withdrawn = "the verdict just published was withdrawn"
+            except OSError as removal:
+                withdrawn = f"the verdict just published could not be withdrawn ({removal})"
+            die(f"cannot append to {self.verdict_log}: {error}; {withdrawn}")
+        print(f"ac-review-run: {result['reviewer']} ({result['model']}) recorded {verdict} "
+              f"for {self.card} in {self.verdict_file}")
+        return 0 if verdict == "PASS" else 1
+
+
+def usage() -> NoReturn:
+    """Refuse a call that is not one card id or --list."""
+    die(f"usage: {NAME} --list | {NAME} <card-id>")
+
+
+def main(argv: List[str]) -> int:
+    """Entry point: --list, or review one card."""
+    if shutil.which("git") is None:
+        die("git is required")
+    if len(argv) != 1:
+        usage()
+    if argv[0] == "--list":
+        for name in KNOWN_REVIEWERS:
+            print(f"{name}: {status_of(name)}")
+        return 0
+    if argv[0].startswith("-"):
+        usage()
+    order = os.environ.get("AC_REVIEWERS", "codex,agy").split(",")
+    for name in order:
+        if name not in KNOWN_REVIEWERS:
+            die(f"AC_REVIEWERS names an unknown reviewer: '{name}' "
+                f"(known: {' '.join(KNOWN_REVIEWERS)})")
+    timeout_text = os.environ.get("AC_REVIEW_TIMEOUT", "1800")
+    if not re.fullmatch(r"[0-9]+", timeout_text) or int(timeout_text) == 0:
+        die(f"AC_REVIEW_TIMEOUT must be a whole number of seconds, not '{timeout_text}'")
+    config = Config(order, int(timeout_text),
+                    os.environ.get("AC_AGY_MODEL", "Gemini Neon (Medium)"))
+    return Run(argv[0], config).review()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ReviewError as failure:
+        print(f"ac-review-run: {failure}", file=sys.stderr)
+        sys.exit(2)
