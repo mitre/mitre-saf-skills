@@ -48,6 +48,13 @@
 # USAGE:  ac-review-prompt.sh <card-id> [base-ref]
 # OUTPUT: the exact prompt text to pass to the review subagent, on stdout.
 #
+# THE BASE, in this order: the base-ref argument; the base of the branch's open
+# pull request, read from GitHub with gh; the git setting
+# branch.<current branch>.gh-merge-base; the fixed list origin/<branch>, main,
+# origin/main, master, origin/master. See "THE BASE COMES FROM THE PULL REQUEST"
+# below. The hooks and the runner give no argument.
+# Run the script in the folder (worktree) that holds the card's work.
+#
 # DETERMINISM: same card + same tree => byte-identical output, which is what
 # lets ac-review-agent-block.sh and ac-gate-tiered.sh regenerate and compare.
 # Do not edit the tree between generating the prompt and spawning the reviewer.
@@ -148,10 +155,154 @@ diverging_base() {
   printf '%s' "$mb"
 }
 
+# THE BASE COMES FROM THE PULL REQUEST (2026-12-26). The fixed list cannot know
+# what a branch sits on. On the third layer of a stack it chose master, and the
+# artifact held the two layers below as well (36,957 added lines where the
+# layer had 4,275). The spawn hook, the gate and the cross-family runner call
+# this script with no base, so a prompt made with the right base was refused as
+# "not the generated one".
+#
+# Every pull request has a base, and GitHub defines it (Aaron, 2026-12-26: read
+# it, do not guess it, and do not treat a stack as a special case). So, with no
+# base argument:
+#   1. The branch has an open pull request: its base on GitHub is the base, AT
+#      THE COMMIT GitHub names. A local branch of that name is not trusted: a
+#      label moved up to HEAD would hide the work from every reviewer.
+#   2. No pull request yet: the git setting branch.<name>.gh-merge-base, when it
+#      is set. `gh pr create` reads the same setting for the base of the pull
+#      request it opens. The local branch is used, otherwise origin/<name>.
+#   3. Otherwise the fixed list, as before.
+# What cannot be read is refused, never replaced by a guess: pull requests with
+# different bases and nothing that names one, a base commit this repository
+# does not have, a setting that names nothing, and a setting in use while
+# GitHub cannot be asked (the setting is written by whoever makes the branch,
+# and that can be the agent under review). With no setting and no answer from
+# GitHub the fixed list is used and the prompt says so: that artifact can only
+# be larger than the pull request, never smaller.
+ref_exists() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1; }
+
+STACK_KEY="branch.$BRANCH.gh-merge-base"
+STACK_BASE="$(git config --get "$STACK_KEY" 2>/dev/null || true)"
+GH_SECONDS="${AC_REVIEW_GH_SECONDS:-20}"
+
+PR_STATE=""
+PR_NUMBER=""
+PR_BASE_NAME=""
+PR_BASE_OID=""
+PR_ERROR=""
+PR_LIST=""
+
+# read_pull_request: the open pull request of this branch, as GitHub has it.
+# Sets PR_STATE to found, none, ambiguous, unreadable, noremote or detached.
+# Pull requests from a fork with the same branch name are not this branch's.
+read_pull_request() {
+  local out rc own pick bases
+  if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then PR_STATE="detached"; return; fi
+  if [ -z "$(git remote 2>/dev/null)" ]; then PR_STATE="noremote"; return; fi
+  if ! command -v gh >/dev/null 2>&1; then
+    PR_STATE="unreadable"; PR_ERROR="the gh tool was not found"; return
+  fi
+  # perl sets the time limit: stock macOS has no `timeout`, and the limit stays
+  # in force for gh after the exec.
+  out="$(GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 perl -e 'alarm shift; exec @ARGV' "$GH_SECONDS" \
+    gh pr list --head "$BRANCH" --state open --json number,baseRefName,baseRefOid,isCrossRepository 2>&1)"
+  rc=$?
+  if [ "$rc" -eq 142 ]; then
+    PR_STATE="unreadable"; PR_ERROR="gh did not answer in $GH_SECONDS seconds"; return
+  fi
+  if [ "$rc" -ne 0 ]; then
+    PR_STATE="unreadable"; PR_ERROR="gh failed: $(printf '%s' "$out" | head -3 | tr '\n' ' ')"; return
+  fi
+  own="$(printf '%s' "$out" | jq -c 'if type == "array" then [.[] | select(.isCrossRepository != true)] | sort_by(.number) else error("not a list") end' 2>/dev/null)"
+  if [ -z "$own" ]; then
+    PR_STATE="unreadable"; PR_ERROR="gh gave an answer that is not a list of pull requests"; return
+  fi
+  if [ "$(printf '%s' "$own" | jq 'length')" -eq 0 ]; then PR_STATE="none"; return; fi
+  pick=""
+  if [ -n "$STACK_BASE" ]; then
+    pick="$(printf '%s' "$own" | jq -c --arg base "$STACK_BASE" '[.[] | select(.baseRefName == $base)][0] // empty')"
+  fi
+  if [ -z "$pick" ]; then
+    bases="$(printf '%s' "$own" | jq '[.[].baseRefName] | unique | length')"
+    if [ "$bases" -gt 1 ]; then
+      PR_STATE="ambiguous"
+      PR_LIST="$(printf '%s' "$own" | jq -r '[.[] | "#\(.number) (base \(.baseRefName))"] | join(", ")')"
+      return
+    fi
+    pick="$(printf '%s' "$own" | jq -c '.[0]')"
+  fi
+  PR_NUMBER="$(printf '%s' "$pick" | jq -r '.number')"
+  PR_BASE_NAME="$(printf '%s' "$pick" | jq -r '.baseRefName // ""')"
+  PR_BASE_OID="$(printf '%s' "$pick" | jq -r '.baseRefOid // ""')"
+  if ! printf '%s' "$PR_BASE_OID" | grep -Eq '^[0-9a-f]{40}$' || [ -z "$PR_BASE_NAME" ]; then
+    PR_STATE="unreadable"; PR_ERROR="gh named no base commit for pull request #$PR_NUMBER"; return
+  fi
+  PR_STATE="found"
+}
+
+CANDIDATES=""
+BASE_SOURCE=""
+PR_LINE=""
+
 if [ -n "${2:-}" ]; then
+  if ! ref_exists "$BASE"; then
+    echo "ac-review-prompt: the requested base '$BASE' is not a branch or a commit of this repository." >&2
+    exit 2
+  fi
   CANDIDATES="$BASE"
+  BASE_SOURCE="the base given on the command line"
+  PR_LINE="not read (the base was given on the command line)"
 else
-  CANDIDATES="origin/$BRANCH main origin/main master origin/master"
+  read_pull_request
+  case "$PR_STATE" in
+    found)
+      if ! ref_exists "$PR_BASE_OID"; then
+        echo "ac-review-prompt: pull request #$PR_NUMBER has the base $PR_BASE_NAME at commit $PR_BASE_OID," >&2
+        echo "  and this repository does not have that commit. Run: git fetch origin $PR_BASE_NAME" >&2
+        exit 2
+      fi
+      CANDIDATES="$PR_BASE_OID"
+      BASE_SOURCE="the open pull request #$PR_NUMBER on GitHub"
+      PR_LINE="#$PR_NUMBER on GitHub, base $PR_BASE_NAME at ${PR_BASE_OID:0:9}"
+      if [ -n "$STACK_BASE" ] && [ "$STACK_BASE" != "$PR_BASE_NAME" ]; then
+        PR_LINE="$PR_LINE (the git setting names $STACK_BASE; the pull request decides)"
+      fi
+      ;;
+    ambiguous)
+      echo "ac-review-prompt: the branch $BRANCH has open pull requests with different bases: $PR_LIST." >&2
+      echo "  Name the base this work is reviewed against: git config $STACK_KEY <base branch>" >&2
+      exit 2
+      ;;
+    unreadable)
+      if [ -n "$STACK_BASE" ]; then
+        echo "ac-review-prompt: the git setting $STACK_KEY names '$STACK_BASE', and GitHub could not be asked" >&2
+        echo "  whether the branch has a pull request with another base: $PR_ERROR" >&2
+        exit 2
+      fi
+      echo "ac-review-prompt: GitHub could not be asked for the pull request of $BRANCH ($PR_ERROR); the fixed list is used." >&2
+      PR_LINE="GitHub could not be asked, so the fixed list was used"
+      ;;
+    none) PR_LINE="no open pull request for the branch $BRANCH on GitHub" ;;
+    noremote) PR_LINE="not read (this repository has no remote)" ;;
+    *) PR_LINE="not read (no branch is checked out)" ;;
+  esac
+
+  if [ -z "$CANDIDATES" ] && [ -n "$STACK_BASE" ]; then
+    if ref_exists "$STACK_BASE"; then
+      CANDIDATES="$STACK_BASE"
+    elif ref_exists "origin/$STACK_BASE"; then
+      CANDIDATES="origin/$STACK_BASE"
+    else
+      echo "ac-review-prompt: the git setting $STACK_KEY names '$STACK_BASE'," >&2
+      echo "  and this repository has no branch $STACK_BASE and no origin/$STACK_BASE." >&2
+      echo "  Correct the setting: git config $STACK_KEY <the branch this one sits on>" >&2
+      exit 2
+    fi
+    BASE_SOURCE="the git setting $STACK_KEY"
+  elif [ -z "$CANDIDATES" ]; then
+    CANDIDATES="origin/$BRANCH main origin/main master origin/master"
+    BASE_SOURCE="the fixed list (origin/$BRANCH, main, origin/main, master, origin/master)"
+  fi
 fi
 
 MERGE_BASE=""
@@ -179,6 +330,11 @@ if [ -z "$MERGE_BASE" ]; then
 fi
 
 BASE="$BASE_USED"
+# The reviewer reads a branch name with its commit, not a bare commit id.
+if [ "$PR_STATE" = "found" ] && [ "$BASE_USED" = "$PR_BASE_OID" ]; then
+  BASE="$PR_BASE_NAME at ${PR_BASE_OID:0:9}"
+fi
+COMMITS_SINCE_BASE="$(git rev-list --count "$MERGE_BASE..HEAD" 2>/dev/null || echo unknown)"
 
 # ---------------------------------------------------------------------------
 # The artifact: WORKING TREE INCLUDED (no ..HEAD), scoped to the card's paths
@@ -265,6 +421,9 @@ rather than assuming it was withheld deliberately.
 ## Card
 $CARD — $TITLE
 Tree under review: HEAD $HEAD_SHA, working tree included (base: $BASE)
+Base chosen by: $BASE_SOURCE
+Pull request: $PR_LINE
+Commits since the base: $COMMITS_SINCE_BASE
 Artifact scope: $SCOPE_NOTE
 $AC_COUNT acceptance criteria
 

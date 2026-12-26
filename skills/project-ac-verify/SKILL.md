@@ -132,6 +132,25 @@ If the card references a design document section (e.g., `§5.3`, `§3.4.2`):
 
 This is CRITICAL. The last session failed because the agent cherry-picked from card descriptions instead of reading the actual design doc sections. The reviewer MUST read the referenced section and compare the implementation against it.
 
+### Which base the artifact is compared with
+
+`ac-review-prompt.sh` chooses the base itself; the hooks and the cross-family runner give it
+no base. Run it in the folder (worktree) that holds the card's work. In this order:
+
+1. **The branch has an open pull request:** its base on GitHub, at the commit GitHub names.
+   This is one rule for a stacked pull request and for one against main. It needs `gh`.
+2. **No pull request yet:** the git setting `branch.<name>.gh-merge-base`, when it is set
+   (`gh pr create` reads the same setting). For a stacked branch with no pull request yet:
+   `git config branch.<name>.gh-merge-base <the branch below>`.
+3. **Otherwise** the fixed list: `origin/<branch>`, `main`, `origin/main`, `master`,
+   `origin/master`.
+
+The prompt states the base, what chose it, the pull request, and the number of commits
+under review. The generator refuses, and prints why, when the base cannot be read: pull
+requests with different bases, a base commit the repository does not have (fetch it), or a
+setting in use while GitHub cannot be asked. Do not pass a base by hand to get past a
+refusal: the hooks regenerate the prompt with no base and refuse one that differs.
+
 ### Step 3: Gather Evidence
 
 ```bash

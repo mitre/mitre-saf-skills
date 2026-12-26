@@ -8,6 +8,13 @@ python3 ~/.claude/hooks/tests/test_ac_gate_hook.py          # 18 cases
 python3 ~/.claude/hooks/tests/test_ac_review_agent_hook.py  # 8 cases
 ```
 
+Run this one too before changing how `../ac-review-prompt.sh` chooses its base. It builds
+its own repository, board and `gh` stand-ins in a temporary folder, so it needs no card:
+
+```sh
+python3 hooks/tests/test_ac_review_prompt_base.py           # 28 cases
+```
+
 Both exit non-zero on any failure. The agent-hook suite generates a REAL
 canonical prompt, so it must be run from inside a git repo that has a beads
 card with acceptance criteria and a non-empty diff against its base
