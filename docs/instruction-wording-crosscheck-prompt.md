@@ -2,7 +2,8 @@
 
 A prompt for an independent reviewing agent. Give the agent this file and a checkout of this
 branch. Everything it needs to read is in this repository; nothing depends on the machine the
-research was done on.
+research was done on. For the scope and context in two minutes, read
+`docs/instruction-wording-START-HERE.md` first.
 
 ---
 
@@ -19,6 +20,8 @@ names, addresses or private repository names to any outside service.
 
 Paths are relative to the root of this repository.
 
+0. The overview: `docs/instruction-wording-START-HERE.md`. It says what is settled and what is
+   open, and defines the terms.
 1. The research page: `docs/instruction-wording-research.md`.
 2. The test, in `docs/instruction-wording-test/`:
    - `situations.txt`: the prompt with the 17 situations.
