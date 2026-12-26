@@ -61,6 +61,13 @@
 
 set -uo pipefail
 
+# Git and gh answer for THIS repository as it is, not as a replacement object or
+# the caller's environment says (Codex review, 2026-12-26): a replacement for
+# the base commit moved the base while the prompt showed the true commit id, and
+# GH_REPO pointed gh at another repository, which had no pull request.
+export GIT_NO_REPLACE_OBJECTS=1
+unset GH_REPO GH_HOST
+
 CARD="${1:-}"
 BASE="${2:-main}"
 
@@ -71,6 +78,16 @@ fi
 
 command -v bd >/dev/null 2>&1 || { echo "ac-review-prompt: bd not found" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "ac-review-prompt: jq not found" >&2; exit 2; }
+
+# Run from the top folder of the repository. The card's paths are relative to
+# it, and git reads a path relative to the current folder: from a subfolder,
+# listed files were left out while the diff was still not empty (Codex, agy and
+# Grok, 2026-12-26; the script had this fault before the pull request change).
+REPO_TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$REPO_TOP" ] || ! cd "$REPO_TOP"; then
+  echo "ac-review-prompt: not inside a git repository." >&2
+  exit 2
+fi
 
 CARD_JSON="$(bd show "$CARD" --json 2>/dev/null)" || true
 
@@ -143,16 +160,28 @@ CARD_PATHS="$(printf '%s\n' "$FILES_SECTION" \
 # ---------------------------------------------------------------------------
 HEAD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 HEAD_FULL="$(git rev-parse HEAD 2>/dev/null || echo "")"
-BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+# The checked-out branch, from its full reference; empty when no branch is
+# checked out. `rev-parse --abbrev-ref HEAD` prints "heads/<name>" when a tag
+# has the name of the branch, and GitHub was then asked for a branch that does
+# not exist.
+BRANCH="$(git symbolic-ref -q HEAD 2>/dev/null || true)"
+BRANCH="${BRANCH#refs/heads/}"
 
+# diverging_base <ref>: status 0 and MB_RESULT when the ref and HEAD have a
+# common ancestor that is not HEAD itself; 1 when the ref does not exist or does
+# not diverge from HEAD; 2 when git finds no common ancestor at all (a shallow
+# or incomplete clone, or an unrelated history). Called without a command
+# substitution, so that the caller sees which of the three it was.
+MB_RESULT=""
 diverging_base() {
-  local cand="$1" mb
+  local cand="$1"
+  MB_RESULT=""
   [ -z "$cand" ] && return 1
   git rev-parse --verify --quiet "$cand" >/dev/null 2>&1 || return 1
-  mb="$(git merge-base "$cand" HEAD 2>/dev/null)" || return 1
-  [ -z "$mb" ] && return 1
-  [ "$mb" = "$HEAD_FULL" ] && return 1
-  printf '%s' "$mb"
+  MB_RESULT="$(git merge-base "$cand" HEAD 2>/dev/null)" || { MB_RESULT=""; return 2; }
+  [ -z "$MB_RESULT" ] && return 2
+  if [ "$MB_RESULT" = "$HEAD_FULL" ]; then MB_RESULT=""; return 1; fi
+  return 0
 }
 
 # THE BASE COMES FROM THE PULL REQUEST (2026-12-26). The fixed list cannot know
@@ -167,75 +196,221 @@ diverging_base() {
 # base argument:
 #   1. The branch has an open pull request: its base on GitHub is the base, AT
 #      THE COMMIT GitHub names. A local branch of that name is not trusted: a
-#      label moved up to HEAD would hide the work from every reviewer.
+#      label moved up to HEAD would hide the work from every reviewer. The head
+#      of the pull request is read too: the local checkout must contain it, or
+#      a checkout that is behind GitHub would be reviewed as the pull request.
 #   2. No pull request yet: the git setting branch.<name>.gh-merge-base, when it
 #      is set. `gh pr create` reads the same setting for the base of the pull
 #      request it opens. The local branch is used, otherwise origin/<name>.
 #   3. Otherwise the fixed list, as before.
-# What cannot be read is refused, never replaced by a guess: pull requests with
-# different bases and nothing that names one, a base commit this repository
-# does not have, a setting that names nothing, and a setting in use while
-# GitHub cannot be asked (the setting is written by whoever makes the branch,
-# and that can be the agent under review). With no setting and no answer from
-# GitHub the fixed list is used and the prompt says so: that artifact can only
-# be larger than the pull request, never smaller.
+# What cannot be read is refused, never replaced by a guess: a repository on
+# GitHub when GitHub cannot be asked (gh missing, logged out, no network, no
+# answer in time), pull requests with different bases and nothing that names
+# one, a base commit this repository does not have, and a setting that is not
+# the name of a branch, a checkout that does not contain the head of the pull
+# request, a base with no common ancestor with HEAD, and no branch checked out
+# in a repository with a remote. A repository with no remote is not asked.
+# Whether a remote is on GitHub is gh's answer, not a reading of the address: a
+# host alias for GitHub has no "github" in it. On gh's word that no remote is
+# on GitHub, the older fixed list applies and the setting is refused.
+# KNOWN LIMIT of the fixed list, not new: it starts with origin/<branch>, so on
+# a branch with NO pull request that is pushed and has more local commits, the
+# artifact is only the part that is not pushed. With a pull request the base of
+# the pull request wins and that cannot happen.
 ref_exists() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1; }
 
 STACK_KEY="branch.$BRANCH.gh-merge-base"
-STACK_BASE="$(git config --get "$STACK_KEY" 2>/dev/null || true)"
+STACK_BASE=""
+# With no branch checked out there is no branch whose setting could apply, and
+# HEAD is not a branch name: a setting written for it is not read.
+if [ -n "$BRANCH" ] && [ "$BRANCH" != "HEAD" ]; then
+  STACK_BASE="$(git config --get "$STACK_KEY" 2>/dev/null || true)"
+fi
+# The setting is the name of a branch. HEAD, HEAD~1 or a commit id are not:
+# origin/HEAD exists in most clones, and "HEAD" would have been taken for it.
+if [ -n "$STACK_BASE" ] && ! git check-ref-format --branch "$STACK_BASE" >/dev/null 2>&1; then
+  echo "ac-review-prompt: the git setting $STACK_KEY holds '$STACK_BASE', which is not the name of a branch." >&2
+  echo "  Correct the setting: git config $STACK_KEY <the branch this one sits on>" >&2
+  exit 2
+fi
 GH_SECONDS="${AC_REVIEW_GH_SECONDS:-20}"
+# A limit of 0 would switch the time limit off (alarm 0 cancels the alarm).
+case "$GH_SECONDS" in
+  ''|*[!0-9]*) GH_SECONDS_VALID="" ;;
+  *) if [ "$GH_SECONDS" -ge 1 ] && [ "$GH_SECONDS" -le 600 ]; then GH_SECONDS_VALID=1; else GH_SECONDS_VALID=""; fi ;;
+esac
+if [ -z "$GH_SECONDS_VALID" ]; then
+  echo "ac-review-prompt: AC_REVIEW_GH_SECONDS must be a whole number of seconds from 1 to 600 (it is '$GH_SECONDS')." >&2
+  exit 2
+fi
+# Set when the base was named (pull request, setting, command line): such a
+# base is used or refused, and never passed over for the next in a list.
+BASE_REQUIRED=""
+# The reference the base label belongs to, and the label the reviewer reads.
+LABELLED_REF=""
+BASE_LABEL=""
 
 PR_STATE=""
 PR_NUMBER=""
 PR_BASE_NAME=""
 PR_BASE_OID=""
+PR_HEAD_OID=""
+PR_MERGE_BASE=""
+HEAD_NAME="$BRANCH"
 PR_ERROR=""
 PR_LIST=""
 
+# ask_github <branch name>: the open pull requests whose head branch has this
+# name. Status 0 and GH_ANSWER (a JSON list) on an answer. Status 1, with
+# PR_STATE and PR_ERROR set, when GitHub cannot be asked, or when gh reports
+# that no remote of this repository is on GitHub.
+GH_ANSWER=""
+ask_github() {
+  local name="$1" out rc errfile err
+  # gh's messages go to a file of their own: a notice on its error output, with
+  # a good answer on its output, made the answer unreadable when the two were
+  # read together.
+  errfile="$(mktemp "${TMPDIR:-/tmp}/acreview-gh.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$errfile" ]; then
+    PR_STATE="unreadable"; PR_ERROR="no temporary file could be made for gh's messages"; return 1
+  fi
+  # The time limit: stock macOS has no `timeout`, so perl supervises gh. An
+  # `alarm` set before an exec of gh does NOT work: gh is a Go program, and Go
+  # programs take SIGALRM and do nothing (measured 2026-12-26: `docker events`
+  # ran on after the alarm). So perl stays as the parent, and when its own
+  # alarm rings it ends gh and exits 142. gh runs in its own process group and
+  # the whole group is ended, with TERM and then always with KILL: a helper
+  # process that gh left behind, or one that does not end on TERM, would keep
+  # the output open, and the command substitution would wait for it.
+  # --limit: gh gives 30 pull requests unless told otherwise, and pull requests
+  # from forks with the same branch name count toward that number.
+  out="$(GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 perl -e '
+      my $limit = shift;
+      my $pid = fork();
+      exit 127 unless defined $pid;
+      if ($pid == 0) { setpgrp(0, 0); exec @ARGV; exit 127; }
+      $SIG{ALRM} = sub {
+        kill "TERM", -$pid;
+        for (1 .. 20) { last if waitpid($pid, 1) == $pid; select(undef, undef, undef, 0.1); }
+        kill "KILL", -$pid;
+        waitpid($pid, 0);
+        exit 142;
+      };
+      alarm $limit;
+      waitpid($pid, 0);
+      exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);
+    ' "$GH_SECONDS" \
+    gh pr list --head "$name" --state open --limit 1000 \
+      --json number,baseRefName,baseRefOid,headRefOid,isCrossRepository,headRepository,headRepositoryOwner 2>"$errfile")"
+  rc=$?
+  err="$(cat "$errfile" 2>/dev/null || true)"
+  rm -f "$errfile"
+  if [ "$rc" -eq 142 ]; then
+    PR_STATE="unreadable"; PR_ERROR="gh did not answer in $GH_SECONDS seconds"; return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    # gh knows which hosts are GitHub (its own logins, host aliases included).
+    # This is its message for a repository with no remote on one of them.
+    case "$err" in
+      *"none of the git remotes configured for this repository point to a known GitHub host"*)
+        PR_STATE="notgithub"; return 1 ;;
+    esac
+    PR_STATE="unreadable"; PR_ERROR="gh failed: $(printf '%s' "$err" | head -3 | tr '\n' ' ')"; return 1
+  fi
+  if ! printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    PR_STATE="unreadable"; PR_ERROR="gh gave an answer that is not a list of pull requests"; return 1
+  fi
+  if [ "$(printf '%s' "$out" | jq 'length')" -ge 1000 ]; then
+    PR_STATE="unreadable"
+    PR_ERROR="gh gave 1000 pull requests for the branch name $name, so the list may be cut short"
+    return 1
+  fi
+  GH_ANSWER="$out"
+  return 0
+}
+
+# this_branch_s <JSON list> <owner/name>: the pull requests of the list whose head
+# is in the repository this branch is pushed to, by number. With no repository
+# known, those that are not from a fork.
+this_branch_s() {
+  printf '%s' "$1" | jq -c --arg own "$2" '
+      def head_repository:
+        (.headRepository.nameWithOwner
+         // ((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // ""))) | ascii_downcase;
+      [.[] | select(if $own != "" then head_repository == ($own | ascii_downcase)
+                    else .isCrossRepository != true end)]
+      | sort_by(.number)' 2>/dev/null
+}
+
 # read_pull_request: the open pull request of this branch, as GitHub has it.
-# Sets PR_STATE to found, none, ambiguous, unreadable, noremote or detached.
-# Pull requests from a fork with the same branch name are not this branch's.
+# Sets PR_STATE to found, none, ambiguous, unreadable, notgithub, noremote or
+# detached.
 read_pull_request() {
-  local out rc own pick bases
+  local own pick pushed push_remote tracked track_remote remote_url own_repo tracked_name
   if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then PR_STATE="detached"; return; fi
   if [ -z "$(git remote 2>/dev/null)" ]; then PR_STATE="noremote"; return; fi
   if ! command -v gh >/dev/null 2>&1; then
     PR_STATE="unreadable"; PR_ERROR="the gh tool was not found"; return
   fi
-  # perl sets the time limit: stock macOS has no `timeout`, and the limit stays
-  # in force for gh after the exec.
-  out="$(GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 perl -e 'alarm shift; exec @ARGV' "$GH_SECONDS" \
-    gh pr list --head "$BRANCH" --state open --json number,baseRefName,baseRefOid,isCrossRepository 2>&1)"
-  rc=$?
-  if [ "$rc" -eq 142 ]; then
-    PR_STATE="unreadable"; PR_ERROR="gh did not answer in $GH_SECONDS seconds"; return
+  # The branch can have another name on GitHub than it has here. Two names are
+  # asked for: where `git push` sends the branch (HEAD_NAME; the local name
+  # when git cannot tell), and the branch it tracks, when that is another name.
+  # A local branch "review" that tracks origin/feature pushes to "feature"
+  # under push.default=upstream and to "review" under push.default=current,
+  # and under the default (simple) git names no push target at all.
+  pushed="$(git for-each-ref --format='%(push:short)' "refs/heads/$BRANCH" 2>/dev/null || true)"
+  push_remote="$(git for-each-ref --format='%(push:remotename)' "refs/heads/$BRANCH" 2>/dev/null || true)"
+  tracked="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$BRANCH" 2>/dev/null || true)"
+  track_remote="$(git for-each-ref --format='%(upstream:remotename)' "refs/heads/$BRANCH" 2>/dev/null || true)"
+  if [ -n "$pushed" ] && [ -n "$push_remote" ]; then
+    case "$pushed" in "$push_remote"/*) HEAD_NAME="${pushed#"$push_remote"/}" ;; esac
   fi
-  if [ "$rc" -ne 0 ]; then
-    PR_STATE="unreadable"; PR_ERROR="gh failed: $(printf '%s' "$out" | head -3 | tr '\n' ' ')"; return
+  tracked_name=""
+  if [ -n "$tracked" ] && [ -n "$track_remote" ]; then
+    case "$tracked" in "$track_remote"/*) tracked_name="${tracked#"$track_remote"/}" ;; esac
   fi
-  own="$(printf '%s' "$out" | jq -c 'if type == "array" then [.[] | select(.isCrossRepository != true)] | sort_by(.number) else error("not a list") end' 2>/dev/null)"
+  # The repository this branch is pushed to (owner/name), from the PUSH address
+  # of its remote: a remote can fetch from upstream and push to the developer's
+  # fork. A pull request is this branch's when its head is in that repository.
+  remote_url="$(git remote get-url --push "${push_remote:-${track_remote:-origin}}" 2>/dev/null || true)"
+  own_repo="$(printf '%s' "$remote_url" | sed -E 's#/*$##; s#\.git$##; s#^.*[:/]([^/:]+/[^/]+)$#\1#')"
+
+  # The branch's own name is asked for first. The tracked name is asked for
+  # only when that finds nothing: a layer made from the layer below tracks that
+  # layer, and the lower layer's pull request must not be taken for this one.
+  ask_github "$HEAD_NAME" || return
+  own="$(this_branch_s "$GH_ANSWER" "$own_repo")"
+  if [ "$own" = "[]" ] && [ -n "$tracked_name" ] && [ "$tracked_name" != "$HEAD_NAME" ]; then
+    ask_github "$tracked_name" || return
+    own="$(this_branch_s "$GH_ANSWER" "$own_repo")"
+  fi
   if [ -z "$own" ]; then
     PR_STATE="unreadable"; PR_ERROR="gh gave an answer that is not a list of pull requests"; return
   fi
-  if [ "$(printf '%s' "$own" | jq 'length')" -eq 0 ]; then PR_STATE="none"; return; fi
+  if [ "$own" = "[]" ]; then PR_STATE="none"; return; fi
+  # More than one open pull request: the setting names the base of the one
+  # meant, when exactly one has that base. Otherwise refused: the lowest number
+  # was taken once, and it was the wrong pull request.
   pick=""
-  if [ -n "$STACK_BASE" ]; then
-    pick="$(printf '%s' "$own" | jq -c --arg base "$STACK_BASE" '[.[] | select(.baseRefName == $base)][0] // empty')"
+  if [ "$(printf '%s' "$own" | jq 'length')" -eq 1 ]; then
+    pick="$(printf '%s' "$own" | jq -c '.[0]')"
+  elif [ -n "$STACK_BASE" ]; then
+    pick="$(printf '%s' "$own" | jq -c --arg base "$STACK_BASE" '[.[] | select(.baseRefName == $base)] | if length == 1 then .[0] else empty end')"
   fi
   if [ -z "$pick" ]; then
-    bases="$(printf '%s' "$own" | jq '[.[].baseRefName] | unique | length')"
-    if [ "$bases" -gt 1 ]; then
-      PR_STATE="ambiguous"
-      PR_LIST="$(printf '%s' "$own" | jq -r '[.[] | "#\(.number) (base \(.baseRefName))"] | join(", ")')"
-      return
-    fi
-    pick="$(printf '%s' "$own" | jq -c '.[0]')"
+    PR_STATE="ambiguous"
+    PR_LIST="$(printf '%s' "$own" | jq -r '[.[] | "#\(.number) (base \(.baseRefName))"] | join(", ")')"
+    return
   fi
   PR_NUMBER="$(printf '%s' "$pick" | jq -r '.number')"
   PR_BASE_NAME="$(printf '%s' "$pick" | jq -r '.baseRefName // ""')"
   PR_BASE_OID="$(printf '%s' "$pick" | jq -r '.baseRefOid // ""')"
+  PR_HEAD_OID="$(printf '%s' "$pick" | jq -r '.headRefOid // ""')"
   if ! printf '%s' "$PR_BASE_OID" | grep -Eq '^[0-9a-f]{40}$' || [ -z "$PR_BASE_NAME" ]; then
     PR_STATE="unreadable"; PR_ERROR="gh named no base commit for pull request #$PR_NUMBER"; return
+  fi
+  if ! printf '%s' "$PR_HEAD_OID" | grep -Eq '^[0-9a-f]{40}$'; then
+    PR_STATE="unreadable"; PR_ERROR="gh named no head commit for pull request #$PR_NUMBER"; return
   fi
   PR_STATE="found"
 }
@@ -250,6 +425,7 @@ if [ -n "${2:-}" ]; then
     exit 2
   fi
   CANDIDATES="$BASE"
+  BASE_REQUIRED=1
   BASE_SOURCE="the base given on the command line"
   PR_LINE="not read (the base was given on the command line)"
 else
@@ -261,7 +437,29 @@ else
         echo "  and this repository does not have that commit. Run: git fetch origin $PR_BASE_NAME" >&2
         exit 2
       fi
+      # The local checkout must hold the pull request: its head on GitHub is
+      # HEAD or an ancestor of HEAD (commits that are not pushed yet sit on top
+      # of it). A checkout that is behind GitHub, or was rewritten, is not it.
+      if ! ref_exists "$PR_HEAD_OID" || ! git merge-base --is-ancestor "$PR_HEAD_OID" HEAD 2>/dev/null; then
+        echo "ac-review-prompt: pull request #$PR_NUMBER has the head commit $PR_HEAD_OID on GitHub," >&2
+        echo "  and the local branch $BRANCH does not contain it. Run: git pull" >&2
+        echo "  (after a local rebase or amend: push first, then review)." >&2
+        exit 2
+      fi
+      # The comparison starts where the two commits GitHub names part. With the
+      # local HEAD in place of the pull request's head, a local merge of the
+      # base moved that point past work that is in the pull request.
+      PR_MERGE_BASE="$(git merge-base "$PR_BASE_OID" "$PR_HEAD_OID" 2>/dev/null || true)"
+      if [ -z "$PR_MERGE_BASE" ]; then
+        echo "ac-review-prompt: git finds no common ancestor of the base and the head of pull request #$PR_NUMBER" >&2
+        echo "  ($PR_BASE_OID and $PR_HEAD_OID). The clone may be shallow or incomplete:" >&2
+        echo "  git fetch --unshallow, then run this again." >&2
+        exit 2
+      fi
       CANDIDATES="$PR_BASE_OID"
+      BASE_REQUIRED=1
+      LABELLED_REF="$PR_BASE_OID"
+      BASE_LABEL="$PR_BASE_NAME at ${PR_BASE_OID:0:9}"
       BASE_SOURCE="the open pull request #$PR_NUMBER on GitHub"
       PR_LINE="#$PR_NUMBER on GitHub, base $PR_BASE_NAME at ${PR_BASE_OID:0:9}"
       if [ -n "$STACK_BASE" ] && [ "$STACK_BASE" != "$PR_BASE_NAME" ]; then
@@ -269,35 +467,60 @@ else
       fi
       ;;
     ambiguous)
-      echo "ac-review-prompt: the branch $BRANCH has open pull requests with different bases: $PR_LIST." >&2
-      echo "  Name the base this work is reviewed against: git config $STACK_KEY <base branch>" >&2
+      echo "ac-review-prompt: the branch $HEAD_NAME has more than one open pull request: $PR_LIST." >&2
+      echo "  When their bases differ, name the base this work is reviewed against:" >&2
+      echo "  git config $STACK_KEY <base branch>. When they have the same base, close the one not meant." >&2
       exit 2
       ;;
     unreadable)
+      # No fall back here. With gh logged out, a stacked pull request got the
+      # artifact against master again (measured 2026-12-26): the fault this
+      # change exists for, behind one line in the prompt.
+      echo "ac-review-prompt: this repository has a remote, and GitHub could not be asked for the pull request" >&2
+      echo "  of the branch $HEAD_NAME: $PR_ERROR" >&2
+      echo "  The base of a review is read from the pull request and is not guessed." >&2
+      echo "  Make gh work (gh auth status), then run this again." >&2
+      exit 2
+      ;;
+    notgithub)
       if [ -n "$STACK_BASE" ]; then
-        echo "ac-review-prompt: the git setting $STACK_KEY names '$STACK_BASE', and GitHub could not be asked" >&2
-        echo "  whether the branch has a pull request with another base: $PR_ERROR" >&2
+        echo "ac-review-prompt: the git setting $STACK_KEY is set, and gh reports that no remote of this" >&2
+        echo "  repository is on GitHub. The setting names the base of a pull request on GitHub and cannot" >&2
+        echo "  be checked here. Remove it: git config --unset $STACK_KEY" >&2
         exit 2
       fi
-      echo "ac-review-prompt: GitHub could not be asked for the pull request of $BRANCH ($PR_ERROR); the fixed list is used." >&2
-      PR_LINE="GitHub could not be asked, so the fixed list was used"
+      PR_LINE="not read (gh reports that no remote of this repository is on GitHub)"
       ;;
-    none) PR_LINE="no open pull request for the branch $BRANCH on GitHub" ;;
+    none) PR_LINE="no open pull request for the branch $HEAD_NAME on GitHub" ;;
     noremote) PR_LINE="not read (this repository has no remote)" ;;
-    *) PR_LINE="not read (no branch is checked out)" ;;
+    *)
+      if [ -n "$(git remote 2>/dev/null)" ]; then
+        echo "ac-review-prompt: no branch is checked out, so the pull request of this work cannot be found:" >&2
+        echo "  check out the branch, then run this again." >&2
+        exit 2
+      fi
+      PR_LINE="not read (no branch is checked out)"
+      ;;
   esac
 
   if [ -z "$CANDIDATES" ] && [ -n "$STACK_BASE" ]; then
-    if ref_exists "$STACK_BASE"; then
-      CANDIDATES="$STACK_BASE"
-    elif ref_exists "origin/$STACK_BASE"; then
-      CANDIDATES="origin/$STACK_BASE"
+    # The setting is a branch name and nothing else. A revision expression
+    # (HEAD~1), a commit id, or a tag with the name of the branch could put the
+    # base anywhere, also on top of the work under review.
+    if git show-ref --verify --quiet "refs/heads/$STACK_BASE" 2>/dev/null; then
+      CANDIDATES="refs/heads/$STACK_BASE"
+      BASE_LABEL="$STACK_BASE"
+    elif git show-ref --verify --quiet "refs/remotes/origin/$STACK_BASE" 2>/dev/null; then
+      CANDIDATES="refs/remotes/origin/$STACK_BASE"
+      BASE_LABEL="origin/$STACK_BASE"
     else
       echo "ac-review-prompt: the git setting $STACK_KEY names '$STACK_BASE'," >&2
       echo "  and this repository has no branch $STACK_BASE and no origin/$STACK_BASE." >&2
       echo "  Correct the setting: git config $STACK_KEY <the branch this one sits on>" >&2
       exit 2
     fi
+    LABELLED_REF="$CANDIDATES"
+    BASE_REQUIRED=1
     BASE_SOURCE="the git setting $STACK_KEY"
   elif [ -z "$CANDIDATES" ]; then
     CANDIDATES="origin/$BRANCH main origin/main master origin/master"
@@ -307,12 +530,31 @@ fi
 
 MERGE_BASE=""
 BASE_USED=""
-for cand in $CANDIDATES; do
-  if MERGE_BASE="$(diverging_base "$cand")"; then
-    BASE_USED="$cand"
-    break
+NO_ANCESTOR=""
+if [ -n "$PR_MERGE_BASE" ]; then
+  # A pull request: the comparison point is already known from GitHub's two
+  # commits. When it is HEAD itself, only uncommitted work is left (below).
+  if [ "$PR_MERGE_BASE" != "$HEAD_FULL" ]; then
+    MERGE_BASE="$PR_MERGE_BASE"
+    BASE_USED="$PR_BASE_OID"
   fi
-done
+else
+  for cand in $CANDIDATES; do
+    diverging_base "$cand"
+    case $? in
+      0) MERGE_BASE="$MB_RESULT"; BASE_USED="$cand"; break ;;
+      2) NO_ANCESTOR="$cand" ;;
+    esac
+  done
+fi
+
+# A named base that has no common ancestor with HEAD is an error. It was taken
+# for "nothing diverges", and the artifact became the uncommitted changes only.
+if [ -z "$MERGE_BASE" ] && [ -n "$NO_ANCESTOR" ] && [ -n "$BASE_REQUIRED" ]; then
+  echo "ac-review-prompt: git finds no common ancestor of HEAD and the base ($NO_ANCESTOR)." >&2
+  echo "  The clone may be shallow or incomplete: git fetch --unshallow, then run this again." >&2
+  exit 2
+fi
 
 # A worktree with uncommitted changes is reviewable even when every ref is an
 # ancestor of HEAD: the artifact is then the uncommitted delta against HEAD.
@@ -330,9 +572,9 @@ if [ -z "$MERGE_BASE" ]; then
 fi
 
 BASE="$BASE_USED"
-# The reviewer reads a branch name with its commit, not a bare commit id.
-if [ "$PR_STATE" = "found" ] && [ "$BASE_USED" = "$PR_BASE_OID" ]; then
-  BASE="$PR_BASE_NAME at ${PR_BASE_OID:0:9}"
+# The reviewer reads a branch name, not a commit id or a full reference name.
+if [ -n "$BASE_LABEL" ] && [ "$BASE_USED" = "$LABELLED_REF" ]; then
+  BASE="$BASE_LABEL"
 fi
 COMMITS_SINCE_BASE="$(git rev-list --count "$MERGE_BASE..HEAD" 2>/dev/null || echo unknown)"
 
@@ -369,6 +611,23 @@ fi
 
 # Tree state outside the card's scope, so the reviewer can fail the
 # "diff shows ONLY files listed" check without receiving the whole branch.
+# The working tree is reviewed on purpose (review before commit). So a file
+# that the pull request on GitHub changes, and that the working tree or a commit
+# not pushed yet has put back, is not in the artifact. The reviewer is told
+# which files those are: without this the artifact was smaller than the pull
+# request and nothing said so (Codex and Grok, 2026-12-26).
+UNDONE=""
+if [ "$PR_STATE" = "found" ] && [ -n "$PR_MERGE_BASE" ]; then
+  if [ -n "$CARD_PATHS" ]; then
+    PUBLISHED_FILES="$(printf '%s\n' "$CARD_PATHS" | xargs git diff --no-renames --name-only "$PR_MERGE_BASE" "$PR_HEAD_OID" -- 2>/dev/null | sort -u)"
+    PRESENT_FILES="$(printf '%s\n' "$CARD_PATHS" | xargs git diff --no-renames --name-only "$PR_MERGE_BASE" -- 2>/dev/null | sort -u)"
+  else
+    PUBLISHED_FILES="$(git diff --no-renames --name-only "$PR_MERGE_BASE" "$PR_HEAD_OID" -- . ':(exclude).beads' 2>/dev/null | sort -u)"
+    PRESENT_FILES="$(git diff --no-renames --name-only "$PR_MERGE_BASE" -- . ':(exclude).beads' 2>/dev/null | sort -u)"
+  fi
+  UNDONE="$(comm -23 <(printf '%s\n' "$PUBLISHED_FILES") <(printf '%s\n' "$PRESENT_FILES") | sed '/^$/d')"
+fi
+
 OUT_OF_SCOPE="$(git status --porcelain --untracked-files=all 2>/dev/null | grep -v '\.beads' | awk '{print $2}' | { grep -vxF -f <(printf '%s\n' "$CARD_PATHS") || true; } | sort)"
 
 # ---------------------------------------------------------------------------
@@ -438,6 +697,14 @@ $AC_COUNT acceptance criteria
 Run: shasum -a 256 $CRIT_FILE $DIFF_FILE
 If either digest differs from the expected value above, STOP and report
 ARTIFACT HASH MISMATCH as your entire answer. Do not review altered material.
+
+## In the pull request on GitHub, and not in this artifact
+Files that the pull request changes and that show no change in this artifact
+(empty means none, and also when the branch has no pull request):
+$UNDONE
+The working tree, or a commit that is not pushed yet, puts these files back to
+the base. They are not reviewed here. Say so in your report when a criterion
+depends on one of them.
 
 ## Tree state outside the card's declared scope
 Changed-or-untracked paths NOT in the card's Files section (empty means none):
