@@ -24,7 +24,8 @@ The reviewer is chosen by configuration only, never per call (no reviewer shoppi
   AC_AGY_MODEL        the Gemini model agy runs; default "Gemini Neon (Medium)".
                       agy also offers Claude models: anything not starting with
                       "Gemini " is refused.
-  AC_CLAUDE_MODEL     the model the Claude CLI runs; default "opus"
+  AC_CLAUDE_MODEL     the model the Claude CLI runs: opus, sonnet, haiku or a claude- name;
+                      default "opus"
   AC_REVIEW_TIMEOUT   seconds the reviewer may take; default 1800
 
 Writes <card>.xfamily.verdict.json, appends one tab-separated line (verdict, diff
@@ -71,6 +72,8 @@ POLICIES = ("prefer-other", "require-other", "same-family")
 # (probed 2026-12-27 on Claude Code 2.1.358: told to create one file and change another,
 # it had Glob, Grep, Read and StructuredOutput only, and both files were as before).
 CLAUDE_TOOLS = "Read,Grep,Glob"
+# AC_CLAUDE_MODEL: an alias of the Claude CLI or a full Claude model name.
+CLAUDE_MODEL_NAME = re.compile(r"opus|sonnet|haiku|claude-[a-z0-9.-]+")
 # API-key variables never reach a reviewer: the reviewers run on the subscription.
 API_KEY_VARIABLES = ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                      "ANTHROPIC_API_KEY")
@@ -501,6 +504,16 @@ def claude_model(raw_path: str) -> str:
     return ",".join(sorted(usage)) if isinstance(usage, dict) else ""
 
 
+def claude_foreign_models(raw_path: str) -> Optional[str]:
+    """The problem when the Claude CLI names a model that is not a Claude model, else None."""
+    foreign = [name for name in claude_model(raw_path).split(",")
+               if name and not name.startswith("claude-")]
+    if foreign:
+        return ("the Claude CLI's output names a model that is not a Claude model: "
+                + ", ".join(foreign))
+    return None
+
+
 def verdict_text(verdict: Dict[str, object]) -> str:
     """The verdict file's text: sorted keys, two-space indent."""
     return json.dumps(verdict, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -705,7 +718,13 @@ class Run:
         From `claude --help` of Claude Code 2.1.358: --restricted removes the tools that run
         commands and ignores user, project and local settings; --tools names the built-in
         tools made available; --permission-prompts none denies anything that would prompt;
-        --add-dir lets the file tools read the state folder, where the artifacts are.
+        --add-dir lets the file tools read the state folder, where the artifacts are;
+        --safe-mode starts with CLAUDE.md, skills, plugins and hooks disabled, so no
+        instruction file of the repository under review or of the user reaches the reviewer.
+        Probed on 2026-12-27 with a CLAUDE.md in the working folder: with --restricted the
+        file did not reach the model, with or without --safe-mode; without --restricted it
+        did. --safe-mode is the documented switch, so the command does not rest on what
+        --restricted happens to do.
         """
         with open(SCHEMA, encoding="utf-8") as handle:
             document = json.load(handle)
@@ -714,7 +733,8 @@ class Run:
         document.pop("$schema", None)
         schema = json.dumps(document, separators=(",", ":"))
         return ["claude", "-p", os.fsdecode(self.prompt), "--output-format", "json",
-                "--json-schema", schema, "--restricted", "--tools", CLAUDE_TOOLS,
+                "--json-schema", schema, "--restricted", "--safe-mode",
+                "--tools", CLAUDE_TOOLS,
                 "--permission-prompts", "none", "--no-session-persistence",
                 "--strict-mcp-config", "--add-dir", STATE_DIR,
                 "--model", self.config.claude_model]
@@ -729,7 +749,8 @@ class Run:
         code = run_reviewer(self.claude_command(), self.root, raw_path, self.config.timeout)
         return Outcome(code, first_line(["claude", "--version"]),
                        claude_model(raw_path) if code == 0 else "",
-                       claude_answer(raw_path, answer) if code == 0 else None)
+                       (claude_answer(raw_path, answer) or claude_foreign_models(raw_path))
+                       if code == 0 else None)
 
     def run_agy(self, answer: str, raw_path: str) -> Outcome:
         """Run agy; its structured answer is taken into the answer file."""
@@ -796,6 +817,9 @@ class Run:
         if reviewer == "agy" and not self.config.agy_model.startswith("Gemini "):
             die(f"AC_AGY_MODEL must be a Gemini model, not '{self.config.agy_model}': the "
                 "cross-family reviewer must not share the maker's family")
+        if reviewer == "claude" and not CLAUDE_MODEL_NAME.fullmatch(self.config.claude_model):
+            die(f"AC_CLAUDE_MODEL must be a Claude model (opus, sonnet, haiku or a claude- "
+                f"name), not '{self.config.claude_model}'")
         self.lock(reviewer)
 
         answer = os.path.join(self.work, "answer.json")

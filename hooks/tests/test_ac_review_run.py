@@ -174,14 +174,15 @@ done
 for v in OPENAI_API_KEY CODEX_API_KEY GEMINI_API_KEY GOOGLE_API_KEY ANTHROPIC_API_KEY; do [ -n "${!v:-}" ] && echo "$v"; done > "$rec/keys"
 verdict=$(node -e "$VERDICT_JS" "$STATE" "$STUB_SAFE" "$STUB_CARD" PASS ok)
 case "${STUB_CLAUDE_MODE:-pass}" in
-  pass) printf '[{"type":"system","subtype":"init","tools":["Glob","Grep","Read","StructuredOutput"]},{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
-  error) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"modelUsage":{"stub-claude-model":{}}}]\n' ;;
-  error_with_answer) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
-  error_flag_only) printf '[{"type":"result","subtype":"success","is_error":true,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
-  odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
-  nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"stub-claude-model":{}}}]\n' ;;
+  pass) printf '[{"type":"system","subtype":"init","tools":["Glob","Grep","Read","StructuredOutput"]},{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
+  error) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"modelUsage":{"claude-stub-model":{}}}]\n' ;;
+  error_with_answer) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
+  error_flag_only) printf '[{"type":"result","subtype":"success","is_error":true,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
+  odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
+  nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"claude-stub-model":{}}}]\n' ;;
   notjson) echo "this is not JSON" ;;
   nomodel) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{}}]\n' "$verdict" ;;
+  othermodel) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{},"gpt-stub-model":{}}}]\n' "$verdict" ;;
 esac
 exit 0
 """
@@ -1058,11 +1059,13 @@ def claude_reviews_for_an_openai_maker():
     assert verdict["overall_verdict"] == "PASS", verdict
     assert verdict["reviewer"] == "claude" and verdict["reviewer_family"] == "anthropic", verdict
     assert verdict["hash_check"] == "runner", verdict
-    assert verdict["model"] == "stub-claude-model", verdict
+    assert verdict["model"] == "claude-stub-model", verdict
     assert verdict["cli_version"] == "9.9.9 (Claude Code)", verdict
     assert read_bytes(os.path.join(rec, "prompt")) == generator_output(hooks, root)
     args = read(os.path.join(rec, "args")).splitlines()
-    for flag in ("-p", "--restricted", "--no-session-persistence", "--strict-mcp-config"):
+    # --safe-mode: no CLAUDE.md of the repository or of the user reaches the reviewer.
+    for flag in ("-p", "--restricted", "--safe-mode", "--no-session-persistence",
+                 "--strict-mcp-config"):
         assert flag in args, (flag, args)
     assert args[args.index("--tools") + 1] == "Read,Grep,Glob", args
     assert args[args.index("--permission-prompts") + 1] == "none", args
@@ -1106,13 +1109,14 @@ def claude_api_key_login_is_not_usable():
 @case
 def each_bad_claude_answer_records_nothing():
     """An error result (also one that carries an answer, also one whose only fault is the error flag), a
-    result that is not a success, no structured answer, output that is not JSON, or no model named:
-    exit 2, no verdict, and the message names the fault."""
+    result that is not a success, no structured answer, output that is not JSON, no model named, or
+    a model named that is not a Claude model: exit 2, no verdict, and the message names the fault."""
     expected = {
         "error": "is not a success", "error_with_answer": "is not a success",
         "error_flag_only": "is not a success", "odd_subtype": "is not a success",
         "nostructured": "carries no structured answer", "notjson": "has no result event",
         "nomodel": "names no model",
+        "othermodel": "names a model that is not a Claude model: gpt-stub-model",
     }
     for mode, message in expected.items():
         root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
@@ -1121,6 +1125,26 @@ def each_bad_claude_answer_records_nothing():
         assert proc.returncode == 2, (mode, proc.returncode, proc.stderr)
         assert message in proc.stderr, (mode, proc.stderr)
         assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json")), mode
+
+
+@case
+def claude_model_setting_must_be_a_claude_model():
+    """AC_CLAUDE_MODEL that is no Claude alias and no claude- name: refused before the CLI runs."""
+    for model in ("gpt-6.3-astra", "Gemini Neon (Medium)", "claude", "opus --bare", ""):
+        root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
+        proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                          env_extra={"AC_MAKER_FAMILY": "openai", "AC_CLAUDE_MODEL": model})
+        assert proc.returncode == 2, (model, proc.returncode, proc.stderr)
+        assert "AC_CLAUDE_MODEL must be a Claude model" in proc.stderr, (model, proc.stderr)
+        assert not os.path.exists(os.path.join(rec, "ran")), model
+        assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json")), model
+    for model in ("sonnet", "claude-opus-5-6"):
+        root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
+        proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                          env_extra={"AC_MAKER_FAMILY": "openai", "AC_CLAUDE_MODEL": model})
+        assert proc.returncode == 0, (model, proc.returncode, proc.stderr)
+        args = read(os.path.join(rec, "args")).splitlines()
+        assert args[args.index("--model") + 1] == model, (model, args)
 
 
 @case
