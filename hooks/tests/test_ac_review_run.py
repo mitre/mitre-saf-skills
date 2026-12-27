@@ -99,6 +99,9 @@ if [ "$1" = "exec" ]; then
     sleep) sleep 30 ;;
     sleep_child) (trap '' TERM; exec sleep 30) & echo $! > "$rec/child"; sleep 30 ;;
     custom) printf '%s' "$STUB_ANSWER" > "$out" ;;
+    alter_artifact)
+      node -e "$VERDICT_JS" "$STATE" "$STUB_SAFE" "$STUB_CARD" PASS ok > "$out"
+      echo "altered during the review" >> "$STATE/$STUB_SAFE.diff" ;;
     late_writer)
       # A process the reviewer leaves behind, writing after the CLI has exited.
       (sleep 2; echo late > "$dir/late.txt") &
@@ -152,6 +155,7 @@ rec="$STUB_RECORD_DIR"
 STATE="$HOME/.claude/state/ac-review"
 if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code)"; exit 0; fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  [ "${STUB_CLAUDE_AUTH:-subscription}" = hang ] && sleep 30
   case "${STUB_CLAUDE_AUTH:-subscription}" in
     subscription) echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}'; exit 0 ;;
     apikey) echo '{"loggedIn": true, "authMethod": "apiKey", "apiProvider": "firstParty"}'; exit 0 ;;
@@ -173,6 +177,7 @@ case "${STUB_CLAUDE_MODE:-pass}" in
   pass) printf '[{"type":"system","subtype":"init","tools":["Glob","Grep","Read","StructuredOutput"]},{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
   error) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"modelUsage":{"stub-claude-model":{}}}]\n' ;;
   error_with_answer) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
+  error_flag_only) printf '[{"type":"result","subtype":"success","is_error":true,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
   odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
   nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"stub-claude-model":{}}}]\n' ;;
   notjson) echo "this is not JSON" ;;
@@ -1044,11 +1049,15 @@ def none_with_nothing_left_out_says_so():
 def claude_reviews_for_an_openai_maker():
     """The Claude CLI as reviewer: read-only options, the canonical prompt, the verdict from its structured answer."""
     root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
-    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "openai"})
+    keys = {name: "sk-seeded" for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY",
+                                           "GOOGLE_API_KEY", "ANTHROPIC_API_KEY")}
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra=dict(keys, AC_MAKER_FAMILY="openai"))
     assert proc.returncode == 0, proc.stderr
     verdict = verdict_of(state)
     assert verdict["overall_verdict"] == "PASS", verdict
     assert verdict["reviewer"] == "claude" and verdict["reviewer_family"] == "anthropic", verdict
+    assert verdict["hash_check"] == "runner", verdict
     assert verdict["model"] == "stub-claude-model", verdict
     assert verdict["cli_version"] == "9.9.9 (Claude Code)", verdict
     assert read_bytes(os.path.join(rec, "prompt")) == generator_output(hooks, root)
@@ -1058,7 +1067,10 @@ def claude_reviews_for_an_openai_maker():
     assert args[args.index("--tools") + 1] == "Read,Grep,Glob", args
     assert args[args.index("--permission-prompts") + 1] == "none", args
     assert args[args.index("--output-format") + 1] == "json", args
-    assert json.loads(args[args.index("--json-schema") + 1]) == json.loads(read(SCHEMA)), args
+    # The real CLI refuses a schema that names its dialect, so "$schema" is left out.
+    wanted = json.loads(read(SCHEMA))
+    assert wanted.pop("$schema"), "the schema file no longer names its dialect"
+    assert json.loads(args[args.index("--json-schema") + 1]) == wanted, args
     assert os.path.realpath(args[args.index("--add-dir") + 1]) == os.path.realpath(state), args
     assert args[args.index("--model") + 1] == "opus", args
     assert read(os.path.join(rec, "stdin")).strip() == "devnull"
@@ -1093,13 +1105,21 @@ def claude_api_key_login_is_not_usable():
 
 @case
 def each_bad_claude_answer_records_nothing():
-    """An error result (also one that carries an answer), a result that is not a success, no structured
-    answer, output that is not JSON, or no model named: exit 2, no verdict."""
-    for mode in ("error", "error_with_answer", "odd_subtype", "nostructured", "notjson", "nomodel"):
+    """An error result (also one that carries an answer, also one whose only fault is the error flag), a
+    result that is not a success, no structured answer, output that is not JSON, or no model named:
+    exit 2, no verdict, and the message names the fault."""
+    expected = {
+        "error": "is not a success", "error_with_answer": "is not a success",
+        "error_flag_only": "is not a success", "odd_subtype": "is not a success",
+        "nostructured": "carries no structured answer", "notjson": "has no result event",
+        "nomodel": "names no model",
+    }
+    for mode, message in expected.items():
         root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
         proc, state = run([CARD], root, hooks, bindir, repo, rec,
                           env_extra={"AC_MAKER_FAMILY": "openai", "STUB_CLAUDE_MODE": mode})
         assert proc.returncode == 2, (mode, proc.returncode, proc.stderr)
+        assert message in proc.stderr, (mode, proc.stderr)
         assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json")), mode
 
 
@@ -1164,6 +1184,79 @@ def locked_reviewer_of_the_makers_family_is_refused():
     assert "maker's family" in proc.stderr and "codex" in proc.stderr, proc.stderr
     assert not os.path.exists(os.path.join(rec, "ran")), "a reviewer ran in the refused round"
     assert verdict_of(state)["reviewer"] == "codex", "the first round's verdict was replaced"
+
+
+@case
+def artifacts_altered_during_the_review_record_nothing():
+    """The diff artifact changes while the reviewer runs: the runner re-hashes afterwards and refuses."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"STUB_MODE": "alter_artifact"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "changed during the review" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def a_reviewer_that_runs_commands_checks_the_hashes_too():
+    """codex can run the checksum itself: the verdict says the reviewer and the runner both checked."""
+    ctx = setup()
+    proc, state = run([CARD], *ctx)
+    assert proc.returncode == 0, proc.stderr
+    assert verdict_of(state)["hash_check"] == "reviewer and runner", verdict_of(state)
+
+
+@case
+def the_record_of_none_is_complete_and_logged():
+    """No reviewer ran: the record names reviewer "none" and its family "none", and the log has its line."""
+    ctx = setup(codex=False, agy=False)
+    proc, state = run([CARD], *ctx)
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    verdict = verdict_of(state)
+    assert verdict["reviewer"] == "none" and verdict["reviewer_family"] == "none", verdict
+    assert log_fields(state) == [["NONE", verdict["diff_sha256"], "none", verdict["criteria_sha256"],
+                                  "", "", "none", "anthropic", "prefer-other"]], log_fields(state)
+
+
+@case
+def a_round_of_none_locks_no_reviewer():
+    """A round that recorded none, then codex becomes usable: codex reviews, and the log holds both lines."""
+    root, hooks, bindir, repo, rec = setup(agy=False)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"STUB_CODEX_LOGIN": "1"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec)
+    assert proc.returncode == 0, proc.stderr
+    assert verdict_of(state)["reviewer"] == "codex"
+    assert [line[0] for line in log_fields(state)] == ["NONE", "PASS"], log_fields(state)
+    assert [line[2] for line in log_fields(state)] == ["none", "codex"], log_fields(state)
+
+
+@case
+def a_claude_login_check_that_hangs_is_cut_off():
+    """`claude auth status` hangs: the check is stopped at the helper limit and reported."""
+    ctx = setup(codex=False, agy=False, claude=True)
+    started = time.time()
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "hang", "AC_REVIEW_TIMEOUT": "2"})
+    assert proc.returncode == 0, proc.stderr
+    assert "claude: not responding (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    assert time.time() - started < 20, time.time() - started
+
+
+@case
+def the_reviewers_are_one_table():
+    """One table binds each reviewer's family, its usability check, how it is run and whether it runs commands."""
+    code = ("import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('runner', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+            "table = module.REVIEWERS\n"
+            "print(json.dumps({name: [r.family, callable(r.usable), callable(getattr(module.Run, r.command)), "
+            "r.runs_commands] for name, r in table.items()}))\n"
+            "print(json.dumps([n for n in ('REVIEWER_FAMILY', 'STATUS_CHECKS') if hasattr(module, n)]))\n")
+    proc = subprocess.run([sys.executable, "-c", code, SCRIPT], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table, leftovers = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert table == {"codex": ["openai", True, True, True], "agy": ["google", True, True, True],
+                     "claude": ["anthropic", True, True, False]}, table
+    assert leftovers == [], f"a second table of reviewers remains: {leftovers}"
 
 
 @case

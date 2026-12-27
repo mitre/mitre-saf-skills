@@ -205,7 +205,13 @@ a setting that names another family inside Claude Code is refused (a Claude make
 be reviewed by the Claude CLI as "another family"); an order that names no reviewer
 outside the maker's family is refused; and `same-family` never replaces a review that a
 card already has. A record of "none" names every usable reviewer that the order left out
-(`usable_left_out`). At the time limit the reviewer's whole process group is
+(`usable_left_out`), names its reviewer as `none`, and has its own line in the log; such a
+line locks no reviewer. The reviewers are one table in the script (`REVIEWERS`): family,
+usability check, the method that runs it read-only, and whether it can run commands.
+After every review the script hashes the two artifacts again and records nothing if either
+changed, so a reviewer without a command tool (the Claude CLI) needs none; the verdict's
+`hash_check` says who checked. The Claude CLI is given the schema without its `$schema`
+line, which it refuses. At the time limit the reviewer's whole process group is
 stopped. Python standard library only; the macOS system Python (3.9) runs it. The script
 itself calls neither `jq` nor `timeout`; `ac-review-prompt.sh`, which it runs, needs `jq`.
 Every round of a card uses the

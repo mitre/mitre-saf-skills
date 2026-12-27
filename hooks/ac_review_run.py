@@ -56,7 +56,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import Dict, Iterator, List, NamedTuple, NoReturn, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, NamedTuple, NoReturn, Optional, Tuple
 
 NAME = "ac_review_run.py"
 HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -64,9 +64,6 @@ GENERATOR = os.path.join(HOOK_DIR, "ac-review-prompt.sh")
 SCHEMA = os.path.join(HOOK_DIR, "ac-review-verdict.schema.json")
 # The same folder ac-review-prompt.sh writes its artifacts to.
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".claude", "state", "ac-review")
-# The reviewers, in the default order, each with its model family.
-REVIEWER_FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic"}
-KNOWN_REVIEWERS = tuple(REVIEWER_FAMILY)
 FAMILIES = ("anthropic", "openai", "google")
 POLICIES = ("prefer-other", "require-other", "same-family")
 # The only tools the Claude CLI gets as a reviewer: it can read, and nothing else. With
@@ -243,7 +240,21 @@ def claude_status() -> str:
     return "usable"
 
 
-STATUS_CHECKS = {"codex": codex_status, "agy": agy_status, "claude": claude_status}
+class Reviewer(NamedTuple):
+    """Everything the script knows about one reviewer CLI, in one place."""
+    family: str                  # the model family it reviews as
+    usable: Callable[[], str]    # "usable", or why it is not
+    command: str                 # the method of Run that runs it read-only
+    runs_commands: bool          # whether it can run the checksum command itself
+
+
+# The reviewers, in the default order. A new reviewer is one entry here and one method.
+REVIEWERS: Dict[str, Reviewer] = {
+    "codex": Reviewer("openai", codex_status, "run_codex", True),
+    "agy": Reviewer("google", agy_status, "run_agy", True),
+    "claude": Reviewer("anthropic", claude_status, "run_claude", False),
+}
+KNOWN_REVIEWERS = tuple(REVIEWERS)
 
 
 def status_of(name: str) -> str:
@@ -253,7 +264,7 @@ def status_of(name: str) -> str:
         raise ValueError(f"unknown reviewer: {name}")
     if shutil.which(name) is None:
         return "not installed"
-    return STATUS_CHECKS[name]()
+    return REVIEWERS[name].usable()
 
 
 def reviewer_environment() -> Dict[str, str]:
@@ -572,7 +583,11 @@ class Run:
                 return handle.readline().strip()
         if os.path.isfile(self.verdict_log) and os.path.getsize(self.verdict_log) > 0:
             with open(self.verdict_log, encoding="utf-8") as handle:
-                last = handle.read().splitlines()[-1]
+                reviewed = [line for line in handle.read().splitlines()
+                            if line and not line.startswith("NONE\t")]
+            if not reviewed:
+                return ""
+            last = reviewed[-1]
             # The third field; the first rounds wrote space-separated lines.
             fields = last.split("\t") if "\t" in last else last.split(" ")
             return fields[2] if len(fields) > 2 else ""
@@ -584,7 +599,7 @@ class Run:
         if previous:
             if previous not in KNOWN_REVIEWERS:
                 die(f"{self.lock_file} names an unknown reviewer: '{previous}'")
-            if REVIEWER_FAMILY[previous] == self.config.maker_family:
+            if REVIEWERS[previous].family == self.config.maker_family:
                 die(f"{self.card} was reviewed by {previous} in an earlier round, and "
                     f"{previous} is of the maker's family ({self.config.maker_family}) now; "
                     "every round uses the same reviewer, so no other reviewer is run")
@@ -596,12 +611,12 @@ class Run:
                     f"is {state} now; every round uses the same reviewer, so no other reviewer "
                     "is run")
             return previous, {previous: state}
-        if not any(REVIEWER_FAMILY[name] != self.config.maker_family for name in self.config.order):
+        if not any(REVIEWERS[name].family != self.config.maker_family for name in self.config.order):
             die(f"AC_REVIEWERS ({','.join(self.config.order)}) names no reviewer outside the "
                 f"maker's family ({self.config.maker_family}); nothing is recorded")
         checked: Dict[str, str] = {}
         for name in self.config.order:
-            if REVIEWER_FAMILY[name] == self.config.maker_family:
+            if REVIEWERS[name].family == self.config.maker_family:
                 # Never probed and never run: it is not a reviewer of another family.
                 self.skipped.append(name)
                 continue
@@ -611,7 +626,7 @@ class Run:
         # "None usable" must not hide a reviewer that the order left out: name each one.
         self.left_out = [name for name in KNOWN_REVIEWERS
                          if name not in self.config.order
-                         and REVIEWER_FAMILY[name] != self.config.maker_family
+                         and REVIEWERS[name].family != self.config.maker_family
                          and status_of(name) == "usable"]
         return "", checked
 
@@ -652,10 +667,12 @@ class Run:
             "card_id": self.card, "overall_verdict": "NONE", "cross_family": "none",
             "criteria_sha256": self.crit_sha, "diff_sha256": self.diff_sha,
             "reviewers_checked": checked, "written_by": NAME, "reason": reason,
-            "usable_left_out": self.left_out,
+            "usable_left_out": self.left_out, "reviewer": "none", "reviewer_family": "none",
         }
         record.update(self.settings_record())
         self.write_verdict(record)
+        self.append_log(("NONE", self.diff_sha, "none", self.crit_sha, "", "", "none",
+                         self.config.maker_family, self.config.policy))
         print(f"ac-review-run: {reason} "
               f"({json.dumps(checked, separators=(',', ':'))}; policy {self.config.policy}); "
               "recorded cross_family none", file=sys.stderr)
@@ -691,24 +708,31 @@ class Run:
         --add-dir lets the file tools read the state folder, where the artifacts are.
         """
         with open(SCHEMA, encoding="utf-8") as handle:
-            schema = json.dumps(json.load(handle), separators=(",", ":"))
+            document = json.load(handle)
+        # The CLI refuses a schema that names its dialect ("no schema with key or ref
+        # https://json-schema.org/draft/2020-12/schema", seen 2026-12-27 on 2.1.358).
+        document.pop("$schema", None)
+        schema = json.dumps(document, separators=(",", ":"))
         return ["claude", "-p", os.fsdecode(self.prompt), "--output-format", "json",
                 "--json-schema", schema, "--restricted", "--tools", CLAUDE_TOOLS,
                 "--permission-prompts", "none", "--no-session-persistence",
                 "--strict-mcp-config", "--add-dir", STATE_DIR,
                 "--model", self.config.claude_model]
 
-    def invoke(self, reviewer: str, answer: str, raw_path: str) -> Outcome:
-        """Run the chosen reviewer CLI; the answer lands in the answer file."""
-        timeout = self.config.timeout
-        if reviewer == "codex":
-            code = run_reviewer(self.codex_command(answer), self.root, raw_path, timeout)
-            return Outcome(code, first_line(["codex", "--version"]), codex_model(raw_path), None)
-        if reviewer == "claude":
-            code = run_reviewer(self.claude_command(), self.root, raw_path, timeout)
-            return Outcome(code, first_line(["claude", "--version"]),
-                           claude_model(raw_path) if code == 0 else "",
-                           claude_answer(raw_path, answer) if code == 0 else None)
+    def run_codex(self, answer: str, raw_path: str) -> Outcome:
+        """Run codex; its answer lands in the answer file."""
+        code = run_reviewer(self.codex_command(answer), self.root, raw_path, self.config.timeout)
+        return Outcome(code, first_line(["codex", "--version"]), codex_model(raw_path), None)
+
+    def run_claude(self, answer: str, raw_path: str) -> Outcome:
+        """Run the Claude CLI; its structured answer is taken into the answer file."""
+        code = run_reviewer(self.claude_command(), self.root, raw_path, self.config.timeout)
+        return Outcome(code, first_line(["claude", "--version"]),
+                       claude_model(raw_path) if code == 0 else "",
+                       claude_answer(raw_path, answer) if code == 0 else None)
+
+    def run_agy(self, answer: str, raw_path: str) -> Outcome:
+        """Run agy; its structured answer is taken into the answer file."""
         # agy's workspace is the only folder it may write to, so it is a fresh, empty folder
         # outside both the repository and the state folder, where the script's own files
         # (prompt, settings, answer, verdict) live. It is left for the system to clear with
@@ -719,9 +743,14 @@ class Run:
             if (scratch + os.sep).startswith(path + os.sep):
                 die(f"agy's temporary folder {scratch} is inside {path}, which must stay "
                     "read-only; set TMPDIR to a folder outside it")
-        code = run_reviewer(self.agy_command(readable), scratch, raw_path, timeout)
+        code = run_reviewer(self.agy_command(readable), scratch, raw_path, self.config.timeout)
         return Outcome(code, first_line(["agy", "--version"]), self.config.agy_model,
                        agy_answer(raw_path, answer) if code == 0 else None)
+
+    def invoke(self, reviewer: str, answer: str, raw_path: str) -> Outcome:
+        """Run the chosen reviewer CLI through its entry in the table."""
+        run_it: Callable[[str, str], Outcome] = getattr(self, REVIEWERS[reviewer].command)
+        return run_it(answer, raw_path)
 
     @contextlib.contextmanager
     def one_at_a_time(self) -> Iterator[None]:
@@ -778,6 +807,13 @@ class Run:
         if tree_snapshot(self.root) != before:
             die(f"the reviewer ({reviewer}) changed the working tree; no verdict recorded. "
                 "The tree snapshot before and after differs.")
+        # The reviewer is told to check the two artifacts' hashes first, and one without a
+        # command tool cannot. So the script checks, whoever reviewed: the artifacts it
+        # hashed before the review are the same bytes after it.
+        artifacts = (self.state_path("criteria.md"), self.state_path("diff"))
+        if tuple(sha256_file(path) for path in artifacts) != (self.crit_sha, self.diff_sha):
+            die(f"the review artifacts changed during the review ({reviewer}); "
+                "no verdict recorded")
         if outcome.code is None:
             die(f"the reviewer ({reviewer}) timed out after {self.config.timeout}s; "
                 "no verdict recorded")
@@ -794,7 +830,9 @@ class Run:
                 f"raw output in {kept}")
         result = self.read_answer(reviewer, answer, kept)
         result.update({"reviewer": reviewer, "cross_family": reviewer,
-                       "reviewer_family": REVIEWER_FAMILY[reviewer],
+                       "reviewer_family": REVIEWERS[reviewer].family,
+                       "hash_check": ("reviewer and runner" if REVIEWERS[reviewer].runs_commands
+                                      else "runner"),
                        "cli_version": outcome.version, "model": outcome.model,
                        "reviewers_checked": checked, "written_by": NAME, "raw_output": kept})
         result.update(self.settings_record())
@@ -841,24 +879,27 @@ class Run:
                 "no verdict recorded")
         return parsed
 
-    def publish(self, result: Dict[str, object]) -> int:
-        """Write the verdict and its log line; return 0 for PASS, 1 for FAIL."""
-        verdict = str(result["overall_verdict"])
-        self.write_verdict(result)
-        fields = (verdict, self.diff_sha, str(result["reviewer"]), self.crit_sha,
-                  str(result["cli_version"]), str(result["model"]),
-                  str(result["reviewer_family"]), self.config.maker_family, self.config.policy)
+    def append_log(self, fields: Tuple[str, ...]) -> None:
+        """Append one tab-separated line to the log; a verdict never stands without it."""
         try:
             with open(self.verdict_log, "a", encoding="utf-8") as handle:
                 handle.write("\t".join(fields) + "\n")
         except OSError as error:
-            # A verdict must never stand without its log line: withdraw it.
             try:
                 os.remove(self.verdict_file)
                 withdrawn = "the verdict just published was withdrawn"
             except OSError as removal:
                 withdrawn = f"the verdict just published could not be withdrawn ({removal})"
             die(f"cannot append to {self.verdict_log}: {error}; {withdrawn}")
+
+    def publish(self, result: Dict[str, object]) -> int:
+        """Write the verdict and its log line; return 0 for PASS, 1 for FAIL."""
+        verdict = str(result["overall_verdict"])
+        self.write_verdict(result)
+        self.append_log((verdict, self.diff_sha, str(result["reviewer"]), self.crit_sha,
+                         str(result["cli_version"]), str(result["model"]),
+                         str(result["reviewer_family"]), self.config.maker_family,
+                         self.config.policy))
         print(f"ac-review-run: {result['reviewer']} ({result['model']}) recorded {verdict} "
               f"for {self.card} in {self.verdict_file}")
         return 0 if verdict == "PASS" else 1
@@ -903,7 +944,7 @@ def main(argv: List[str]) -> int:
         usage()
     if argv[0] == "--list":
         for name in KNOWN_REVIEWERS:
-            print(f"{name}: {status_of(name)} ({REVIEWER_FAMILY[name]})")
+            print(f"{name}: {status_of(name)} ({REVIEWERS[name].family})")
         return 0
     if argv[0].startswith("-"):
         usage()
