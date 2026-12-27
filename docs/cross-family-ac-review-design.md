@@ -179,3 +179,42 @@ installed by copying, as for every hook.
 2. Which Gemini variant and effort to pin.
 3. Measuring catch rates by reviewer family on real cards (open question 4 of the
    multi-runtime design).
+
+## Revision of 2026-12-27: one independent reviewer, chosen by policy
+
+Ruled by the owner on 2026-12-27. It replaces Decision items 1 and 5 above; items 2 to 4, 6 and 7 stand.
+
+**Why.** On 2026-12-26 the owner ruled that on his machine a review is done by another model family, never by a
+Claude subagent. The gate as built reads only the Claude reviewer's verdict, so a card reviewed by Codex could not be
+resolved. And the design above assumed that the maker is Claude and that a second harness exists. A person who works
+in Codex, or who has one harness only, could not use the skills. The owner's words: do not make it so strict; a user
+may not have another harness, may use Codex and not Claude, and may not have PAL.
+
+**The decision.**
+
+1. **One reviewer decides a card, and it must be independent of the maker.** A reviewer from another model family is
+   the preferred kind of independent. A fresh reviewer of the maker's own family is the fallback.
+2. **The maker's family is a setting** (`AC_MAKER_FAMILY`: `anthropic`, `openai`, `google`), not an assumption.
+3. **Reviewers are one table of subscription CLIs with their family:** Codex (`openai`), agy pinned to a Gemini model
+   (`google`), and the Claude CLI (`anthropic`). A reviewer of the maker's own family is never the other-family
+   reviewer. Nothing runs through PAL.
+4. **One policy setting** (`AC_REVIEW_POLICY`), with three values:
+   - `prefer-other`, the default: the first usable reviewer of another family. When none is usable the runner
+     records that, and a fresh same-family review then counts.
+   - `require-other`: only a PASS from another family opens the gate. When none is usable the gate says so; the
+     owner can still resolve a gate himself, as before.
+   - `same-family`: a fresh reviewer of the maker's own family, by choice. This is the gate as it worked before.
+5. **The gate reads the review that the policy names.** The two verdict files stay (`<card>.verdict.json` from the
+   harness's own reviewer, `<card>.xfamily.verdict.json` from the runner), so the hash-bound artifacts and the
+   reviewer prompt do not change. Under `prefer-other` a same-family PASS counts only together with the runner's
+   record that no other family was usable, so the maker cannot skip a usable reviewer.
+6. **The ledger records** the policy, the reviewer, its family, and whether the review was same-family.
+7. **Unchanged:** the maker never chooses the reviewer for one card, never writes or relays a verdict, and the
+   reviewer sees the artifact the generator made. Lite mode has no reviewer.
+
+**Where it is built.** Cards on epic `mitre-saf-skills-jp3`: `.5` (runner: maker family, reviewer table, policy),
+`.6` (same-family review by the runner for a harness with no reviewer subagent), `.3` (gate), `.4` (skill text,
+install, a live card). `.2` (the runner as first written) stands.
+
+**Not decided here:** which Gemini variant agy pins (open item 2 above), and measuring catch rates by family (open
+item 3).
