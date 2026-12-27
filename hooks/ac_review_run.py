@@ -227,11 +227,13 @@ def claude_status() -> str:
 
     `claude auth status` prints one JSON object with "loggedIn" and "authMethod" (read
     2026-12-27 on Claude Code 2.1.358). Any other login method is a paid API; output that
-    is not that object is no proof of a login.
+    is not that object is no proof of a login, and neither is a status command that fails.
     """
     code, report = output_of(["claude", "auth", "status"], merge_stderr=False)
     if code is None:
         return "not responding"
+    if code != 0:
+        return "not logged in"
     try:
         status = json.loads(report)
     except ValueError:

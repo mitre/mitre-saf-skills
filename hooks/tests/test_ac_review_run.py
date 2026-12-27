@@ -163,6 +163,8 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
     subscription) echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}'; exit 0 ;;
     apikey) echo '{"loggedIn": true, "authMethod": "apiKey", "apiProvider": "firstParty"}'; exit 0 ;;
     out) echo '{"loggedIn": false}'; exit 1 ;;
+    out_quietly) echo '{"loggedIn": false}'; exit 0 ;;
+    failed) echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}'; exit 1 ;;
     garbage) echo 'not json'; exit 0 ;;
   esac
 fi
@@ -184,6 +186,8 @@ case "${STUB_CLAUDE_MODE:-pass}" in
   odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
   nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"claude-stub-model":{}}}]\n' ;;
   notjson) echo "this is not JSON" ;;
+  emptylist) echo "[]" ;;
+  modelnotobject) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":"opus"}]\n' "$verdict" ;;
   badjson) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s\n' "$verdict" ;;
   lastnotresult) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}},{"type":"system","subtype":"note"}]\n' "$verdict" ;;
   lastnotobject) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}},"result"]\n' "$verdict" ;;
@@ -1127,6 +1131,12 @@ def claude_api_key_login_is_not_usable():
     assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
     proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "garbage"})
     assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    # Logged out with a zero exit status: the "loggedIn" field alone decides.
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "out_quietly"})
+    assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    # A status command that fails is no proof of a login, whatever it printed.
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "failed"})
+    assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
     proc, _ = run(["--list"], *ctx)
     assert "claude: usable (anthropic)" in proc.stdout.splitlines(), proc.stdout
 
@@ -1143,6 +1153,7 @@ def each_bad_claude_answer_records_nothing():
         "error_flag_only": "is not a success", "odd_subtype": "is not a success",
         "nostructured": "carries no structured answer", "notjson": "has no result event",
         "badjson": "has no result event", "lastnotresult": "has no result event",
+        "emptylist": "has no result event", "modelnotobject": "names no model",
         "lastnotobject": "has no result event",
         "nomodel": "names no model",
         "othermodel": "names a model that is not a Claude model: gpt-stub-model",
