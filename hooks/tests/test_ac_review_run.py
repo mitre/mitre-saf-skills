@@ -102,6 +102,9 @@ if [ "$1" = "exec" ]; then
     alter_artifact)
       node -e "$VERDICT_JS" "$STATE" "$STUB_SAFE" "$STUB_CARD" PASS ok > "$out"
       echo "altered during the review" >> "$STATE/$STUB_SAFE.diff" ;;
+    alter_criteria)
+      node -e "$VERDICT_JS" "$STATE" "$STUB_SAFE" "$STUB_CARD" PASS ok > "$out"
+      echo "altered during the review" >> "$STATE/$STUB_SAFE.criteria.md" ;;
     late_writer)
       # A process the reviewer leaves behind, writing after the CLI has exited.
       (sleep 2; echo late > "$dir/late.txt") &
@@ -181,6 +184,9 @@ case "${STUB_CLAUDE_MODE:-pass}" in
   odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}}]\n' "$verdict" ;;
   nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"claude-stub-model":{}}}]\n' ;;
   notjson) echo "this is not JSON" ;;
+  badjson) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s\n' "$verdict" ;;
+  lastnotresult) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}},{"type":"system","subtype":"note"}]\n' "$verdict" ;;
+  lastnotobject) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{}}},"result"]\n' "$verdict" ;;
   nomodel) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{}}]\n' "$verdict" ;;
   othermodel) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"claude-stub-model":{},"gpt-stub-model":{}}}]\n' "$verdict" ;;
 esac
@@ -938,6 +944,25 @@ def openai_maker_gets_the_next_family():
 
 
 @case
+def google_maker_skips_agy():
+    """Maker family google: codex reviews and agy is skipped; with only agy usable, none is recorded."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra={"AC_MAKER_FAMILY": "google", "AC_REVIEWERS": "agy,codex"})
+    assert proc.returncode == 0, proc.stderr
+    assert read(os.path.join(rec, "ran")).strip() == "codex"
+    verdict = verdict_of(state)
+    assert verdict["reviewer"] == "codex" and verdict["reviewer_family"] == "openai", verdict
+    assert verdict["maker_family"] == "google", verdict
+    assert verdict["skipped_same_family"] == ["agy"], verdict
+    root, hooks, bindir, repo, rec = setup(codex=False)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "google"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    assert not os.path.exists(os.path.join(rec, "ran")), "agy ran for a google maker"
+    assert verdict_of(state)["skipped_same_family"] == ["agy"]
+
+
+@case
 def unknown_maker_family_is_refused():
     """AC_MAKER_FAMILY outside the three names: exit 2 naming them, nothing runs."""
     root, hooks, bindir, repo, rec = setup()
@@ -1109,12 +1134,16 @@ def claude_api_key_login_is_not_usable():
 @case
 def each_bad_claude_answer_records_nothing():
     """An error result (also one that carries an answer, also one whose only fault is the error flag), a
-    result that is not a success, no structured answer, output that is not JSON, no model named, or
-    a model named that is not a Claude model: exit 2, no verdict, and the message names the fault."""
+    result that is not a success, no structured answer, output that is not JSON, a list cut off in
+    the middle, a list whose last event is not a result or not an object (though an earlier event
+    carries a valid answer), no model named, or a model named that is not a Claude model: exit 2,
+    no verdict, and the message names the fault."""
     expected = {
         "error": "is not a success", "error_with_answer": "is not a success",
         "error_flag_only": "is not a success", "odd_subtype": "is not a success",
         "nostructured": "carries no structured answer", "notjson": "has no result event",
+        "badjson": "has no result event", "lastnotresult": "has no result event",
+        "lastnotobject": "has no result event",
         "nomodel": "names no model",
         "othermodel": "names a model that is not a Claude model: gpt-stub-model",
     }
@@ -1215,6 +1244,16 @@ def artifacts_altered_during_the_review_record_nothing():
     """The diff artifact changes while the reviewer runs: the runner re-hashes afterwards and refuses."""
     root, hooks, bindir, repo, rec = setup()
     proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"STUB_MODE": "alter_artifact"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "changed during the review" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def criteria_altered_during_the_review_record_nothing():
+    """The criteria artifact changes while the reviewer runs: refused, as for the diff."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"STUB_MODE": "alter_criteria"})
     assert proc.returncode == 2, (proc.returncode, proc.stderr)
     assert "changed during the review" in proc.stderr, proc.stderr
     assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
