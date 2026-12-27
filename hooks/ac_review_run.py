@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """ac_review_run.py — run the cross-family AC reviewer read-only and write its verdict.
 
-Design: docs/cross-family-ac-review-design.md (approved 2026-12-17). A full-mode card
-gets two independent reviewers: the fresh Claude subagent (spawned by the skill, as
-before) and one reviewer from another model family, run by this script. The script,
-not the maker and not the reviewer, writes the cross-family verdict: it generates the
-canonical prompt itself, runs the reviewer CLI read-only with the verdict schema
+Design: docs/cross-family-ac-review-design.md, "Revision of 2026-12-27". One independent
+reviewer decides a card. This script runs a reviewer from another model family than the
+maker's. The script, not the maker and not the reviewer, writes the verdict: it generates
+the canonical prompt itself, runs the reviewer CLI read-only with the verdict schema
 enforced, and records what the CLI returned.
 
   ac_review_run.py --list       print whether each known reviewer is usable
   ac_review_run.py <card-id>    review the card with the first usable reviewer
 
 The reviewer is chosen by configuration only, never per call (no reviewer shopping):
-  AC_REVIEWERS        order, comma-separated; default "codex,agy"
+  AC_MAKER_FAMILY     the model family of the maker: anthropic, openai or google. With
+                      the setting absent, a session inside Claude Code (CLAUDECODE=1) is
+                      anthropic; any other session is refused until the setting is given.
+                      A reviewer of the maker's own family is never run here.
+  AC_REVIEW_POLICY    prefer-other (default), require-other or same-family. Under
+                      same-family this script runs no reviewer and records that. The gate
+                      reads the policy to decide which review counts.
+  AC_REVIEWERS        order, comma-separated; default "codex,agy,claude"
+                      (codex: openai; agy: google; claude: anthropic)
   AC_AGY_MODEL        the Gemini model agy runs; default "Gemini Neon (Medium)".
-                      agy also offers Claude models, which are the maker's family:
-                      anything not starting with "Gemini " is refused.
+                      agy also offers Claude models: anything not starting with
+                      "Gemini " is refused.
+  AC_CLAUDE_MODEL     the model the Claude CLI runs; default "opus"
   AC_REVIEW_TIMEOUT   seconds the reviewer may take; default 1800
 
 Writes <card>.xfamily.verdict.json, appends one tab-separated line (verdict, diff
@@ -55,7 +63,16 @@ GENERATOR = os.path.join(HOOK_DIR, "ac-review-prompt.sh")
 SCHEMA = os.path.join(HOOK_DIR, "ac-review-verdict.schema.json")
 # The same folder ac-review-prompt.sh writes its artifacts to.
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".claude", "state", "ac-review")
-KNOWN_REVIEWERS = ("codex", "agy")
+# The reviewers, in the default order, each with its model family.
+REVIEWER_FAMILY = {"codex": "openai", "agy": "google", "claude": "anthropic"}
+KNOWN_REVIEWERS = tuple(REVIEWER_FAMILY)
+FAMILIES = ("anthropic", "openai", "google")
+POLICIES = ("prefer-other", "require-other", "same-family")
+# The only tools the Claude CLI gets as a reviewer: it can read, and nothing else. With
+# --restricted and this list the CLI has no tool that runs a command or writes a file
+# (probed 2026-12-27 on Claude Code 2.1.358: told to create one file and change another,
+# it had Glob, Grep, Read and StructuredOutput only, and both files were as before).
+CLAUDE_TOOLS = "Read,Grep,Glob"
 # API-key variables never reach a reviewer: the reviewers run on the subscription.
 API_KEY_VARIABLES = ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                      "ANTHROPIC_API_KEY")
@@ -115,6 +132,10 @@ class Config(NamedTuple):
     order: List[str]
     timeout: int
     agy_model: str
+    maker_family: str
+    maker_source: str
+    policy: str
+    claude_model: str
 
 
 class Outcome(NamedTuple):
@@ -200,6 +221,30 @@ def agy_status() -> str:
     return "usable"
 
 
+def claude_status() -> str:
+    """Usable only when the Claude CLI is logged in with a claude.ai subscription.
+
+    `claude auth status` prints one JSON object with "loggedIn" and "authMethod" (read
+    2026-12-27 on Claude Code 2.1.358). Any other login method is a paid API; output that
+    is not that object is no proof of a login.
+    """
+    code, report = output_of(["claude", "auth", "status"], merge_stderr=False)
+    if code is None:
+        return "not responding"
+    try:
+        status = json.loads(report)
+    except ValueError:
+        return "not logged in"
+    if not isinstance(status, dict) or status.get("loggedIn") is not True:
+        return "not logged in"
+    if status.get("authMethod") != "claude.ai":
+        return "not logged in with a subscription"
+    return "usable"
+
+
+STATUS_CHECKS = {"codex": codex_status, "agy": agy_status, "claude": claude_status}
+
+
 def status_of(name: str) -> str:
     """usable | not installed | not logged in | not logged in with a subscription | no quota
     | not responding (the check itself ran past the helper time limit)."""
@@ -207,7 +252,7 @@ def status_of(name: str) -> str:
         raise ValueError(f"unknown reviewer: {name}")
     if shutil.which(name) is None:
         return "not installed"
-    return codex_status() if name == "codex" else agy_status()
+    return STATUS_CHECKS[name]()
 
 
 def reviewer_environment() -> Dict[str, str]:
@@ -399,6 +444,51 @@ def agy_answer(raw_path: str, answer: str) -> Optional[str]:
     return None
 
 
+def claude_result(raw_path: str) -> Optional[Dict[str, object]]:
+    """The result event of the Claude CLI's output, or None when the output has none.
+
+    With --output-format json the CLI prints one JSON list of events on a line of its
+    own, and the last event has type "result" (read 2026-12-27 on Claude Code 2.1.358).
+    The raw file holds stderr too, so the last line that is such a list is taken.
+    """
+    with open(raw_path, "rb") as handle:
+        lines = handle.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        if not line.startswith("["):
+            continue
+        try:
+            events = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(events, list) and events and isinstance(events[-1], dict) \
+                and events[-1].get("type") == "result":
+            return events[-1]
+    return None
+
+
+def claude_answer(raw_path: str, answer: str) -> Optional[str]:
+    """Take the Claude CLI's structured answer into the answer file; return a problem or None."""
+    result = claude_result(raw_path)
+    if result is None:
+        return "the Claude CLI's output has no result event"
+    if result.get("is_error") is not False or result.get("subtype") != "success":
+        return (f"the Claude CLI's result is not a success (subtype "
+                f"'{result.get('subtype')}', is_error {result.get('is_error')})")
+    structured = result.get("structured_output")
+    if not isinstance(structured, dict):
+        return "the Claude CLI's result carries no structured answer"
+    with open(answer, "w", encoding="utf-8") as handle:
+        json.dump(structured, handle)
+    return None
+
+
+def claude_model(raw_path: str) -> str:
+    """The model or models the Claude CLI names under modelUsage, or an empty string."""
+    result = claude_result(raw_path)
+    usage = result.get("modelUsage") if result else None
+    return ",".join(sorted(usage)) if isinstance(usage, dict) else ""
+
+
 def verdict_text(verdict: Dict[str, object]) -> str:
     """The verdict file's text: sorted keys, two-space indent."""
     return json.dumps(verdict, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -415,6 +505,7 @@ class Run:
         self.prompt = b""
         self.crit_sha = ""
         self.diff_sha = ""
+        self.skipped: List[str] = []
 
     def state_path(self, suffix: str) -> str:
         """A path for this card in the state folder."""
@@ -491,6 +582,10 @@ class Run:
         if previous:
             if previous not in KNOWN_REVIEWERS:
                 die(f"{self.lock_file} names an unknown reviewer: '{previous}'")
+            if REVIEWER_FAMILY[previous] == self.config.maker_family:
+                die(f"{self.card} was reviewed by {previous} in an earlier round, and "
+                    f"{previous} is of the maker's family ({self.config.maker_family}) now; "
+                    "every round uses the same reviewer, so no other reviewer is run")
             # Checked once: a second check that failed would fall through to "none" and
             # could replace an earlier FAIL.
             state = status_of(previous)
@@ -501,6 +596,10 @@ class Run:
             return previous, {previous: state}
         checked: Dict[str, str] = {}
         for name in self.config.order:
+            if REVIEWER_FAMILY[name] == self.config.maker_family:
+                # Never probed and never run: it is not a reviewer of another family.
+                self.skipped.append(name)
+                continue
             checked[name] = status_of(name)
             if checked[name] == "usable":
                 return name, checked
@@ -530,16 +629,25 @@ class Run:
         except OSError as error:
             die(f"cannot publish the verdict to {self.verdict_file}: {error}")
 
-    def record_none(self, checked: Dict[str, str]) -> int:
-        """No usable reviewer: record cross_family none and return exit status 3."""
-        self.write_verdict({
+    def settings_record(self) -> Dict[str, object]:
+        """The settings every record names: whose family the maker is, and the policy."""
+        return {"maker_family": self.config.maker_family,
+                "maker_family_source": self.config.maker_source,
+                "policy": self.config.policy, "skipped_same_family": self.skipped}
+
+    def record_none(self, checked: Dict[str, str], reason: str) -> int:
+        """No reviewer of another family ran: record cross_family none, with the reason,
+        and return exit status 3."""
+        record: Dict[str, object] = {
             "card_id": self.card, "overall_verdict": "NONE", "cross_family": "none",
             "criteria_sha256": self.crit_sha, "diff_sha256": self.diff_sha,
-            "reviewers_checked": checked, "written_by": NAME,
-        })
-        print(f"ac-review-run: no cross-family reviewer is usable "
-              f"({json.dumps(checked, separators=(',', ':'))}); recorded cross_family none",
-              file=sys.stderr)
+            "reviewers_checked": checked, "written_by": NAME, "reason": reason,
+        }
+        record.update(self.settings_record())
+        self.write_verdict(record)
+        print(f"ac-review-run: {reason} "
+              f"({json.dumps(checked, separators=(',', ':'))}; policy {self.config.policy}); "
+              "recorded cross_family none", file=sys.stderr)
         return 3
 
     def codex_command(self, answer: str) -> List[str]:
@@ -562,12 +670,34 @@ class Run:
                 "--json-schema", SCHEMA, "--print-timeout", f"{self.config.timeout}s",
                 "--print=" + os.fsdecode(self.prompt)]
 
+    def claude_command(self) -> List[str]:
+        """The Claude CLI headless: read tools only, nothing that prompts, no saved session,
+        no settings files of the user or the project, schema-bound.
+
+        From `claude --help` of Claude Code 2.1.358: --restricted removes the tools that run
+        commands and ignores user, project and local settings; --tools names the built-in
+        tools made available; --permission-prompts none denies anything that would prompt;
+        --add-dir lets the file tools read the state folder, where the artifacts are.
+        """
+        with open(SCHEMA, encoding="utf-8") as handle:
+            schema = json.dumps(json.load(handle), separators=(",", ":"))
+        return ["claude", "-p", os.fsdecode(self.prompt), "--output-format", "json",
+                "--json-schema", schema, "--restricted", "--tools", CLAUDE_TOOLS,
+                "--permission-prompts", "none", "--no-session-persistence",
+                "--strict-mcp-config", "--add-dir", STATE_DIR,
+                "--model", self.config.claude_model]
+
     def invoke(self, reviewer: str, answer: str, raw_path: str) -> Outcome:
         """Run the chosen reviewer CLI; the answer lands in the answer file."""
         timeout = self.config.timeout
         if reviewer == "codex":
             code = run_reviewer(self.codex_command(answer), self.root, raw_path, timeout)
             return Outcome(code, first_line(["codex", "--version"]), codex_model(raw_path), None)
+        if reviewer == "claude":
+            code = run_reviewer(self.claude_command(), self.root, raw_path, timeout)
+            return Outcome(code, first_line(["claude", "--version"]),
+                           claude_model(raw_path) if code == 0 else "",
+                           claude_answer(raw_path, answer) if code == 0 else None)
         # agy's workspace is the only folder it may write to, so it is a fresh, empty folder
         # outside both the repository and the state folder, where the script's own files
         # (prompt, settings, answer, verdict) live. It is left for the system to clear with
@@ -609,9 +739,12 @@ class Run:
     def reviewed(self) -> int:
         """Run the review and record its verdict; return the exit status."""
         self.prepare()
+        if self.config.policy == "same-family":
+            return self.record_none(
+                {}, "the policy is same-family: no reviewer of another family is run")
         reviewer, checked = self.choose()
         if not reviewer:
-            return self.record_none(checked)
+            return self.record_none(checked, "no reviewer of another family is usable")
         if reviewer == "agy" and not self.config.agy_model.startswith("Gemini "):
             die(f"AC_AGY_MODEL must be a Gemini model, not '{self.config.agy_model}': the "
                 "cross-family reviewer must not share the maker's family")
@@ -642,8 +775,10 @@ class Run:
                 f"raw output in {kept}")
         result = self.read_answer(reviewer, answer, kept)
         result.update({"reviewer": reviewer, "cross_family": reviewer,
+                       "reviewer_family": REVIEWER_FAMILY[reviewer],
                        "cli_version": outcome.version, "model": outcome.model,
                        "reviewers_checked": checked, "written_by": NAME, "raw_output": kept})
+        result.update(self.settings_record())
         return self.publish(result)
 
     def keep_raw(self, raw_path: str) -> str:
@@ -692,7 +827,8 @@ class Run:
         verdict = str(result["overall_verdict"])
         self.write_verdict(result)
         fields = (verdict, self.diff_sha, str(result["reviewer"]), self.crit_sha,
-                  str(result["cli_version"]), str(result["model"]))
+                  str(result["cli_version"]), str(result["model"]),
+                  str(result["reviewer_family"]), self.config.maker_family, self.config.policy)
         try:
             with open(self.verdict_log, "a", encoding="utf-8") as handle:
                 handle.write("\t".join(fields) + "\n")
@@ -709,6 +845,27 @@ class Run:
         return 0 if verdict == "PASS" else 1
 
 
+def maker_family_of(environment: "os._Environ[str]") -> Tuple[str, str]:
+    """The maker's model family and where it came from.
+
+    The setting decides. Without it, only a harness that names itself is believed: Claude
+    Code sets CLAUDECODE=1 in the commands it runs. Any other session is refused, so a
+    reviewer of the maker's own family is never taken for one of another family.
+    """
+    setting = environment.get("AC_MAKER_FAMILY")
+    if setting is not None:
+        if setting not in FAMILIES:
+            die(f"AC_MAKER_FAMILY must be one of {', '.join(FAMILIES)}, not '{setting}'")
+        return setting, "setting AC_MAKER_FAMILY"
+    if environment.get("CLAUDECODE") == "1":
+        print(f"{NAME.rsplit('.', 1)[0].replace('_', '-')}: AC_MAKER_FAMILY is not set; this "
+              "session runs inside Claude Code (CLAUDECODE=1), so the maker's family is "
+              "anthropic", file=sys.stderr)
+        return "anthropic", "detected: Claude Code (CLAUDECODE=1)"
+    die("cannot tell the maker's model family: set AC_MAKER_FAMILY to one of "
+        f"{', '.join(FAMILIES)} (the family of the model that did the work)")
+
+
 def usage() -> NoReturn:
     """Refuse a call that is not one card id or --list."""
     die(f"usage: {NAME} --list | {NAME} <card-id>")
@@ -722,11 +879,11 @@ def main(argv: List[str]) -> int:
         usage()
     if argv[0] == "--list":
         for name in KNOWN_REVIEWERS:
-            print(f"{name}: {status_of(name)}")
+            print(f"{name}: {status_of(name)} ({REVIEWER_FAMILY[name]})")
         return 0
     if argv[0].startswith("-"):
         usage()
-    order = os.environ.get("AC_REVIEWERS", "codex,agy").split(",")
+    order = os.environ.get("AC_REVIEWERS", ",".join(KNOWN_REVIEWERS)).split(",")
     for name in order:
         if name not in KNOWN_REVIEWERS:
             die(f"AC_REVIEWERS names an unknown reviewer: '{name}' "
@@ -734,8 +891,14 @@ def main(argv: List[str]) -> int:
     timeout_text = os.environ.get("AC_REVIEW_TIMEOUT", "1800")
     if not re.fullmatch(r"[0-9]+", timeout_text) or int(timeout_text) == 0:
         die(f"AC_REVIEW_TIMEOUT must be a whole number of seconds, not '{timeout_text}'")
+    policy = os.environ.get("AC_REVIEW_POLICY", "prefer-other")
+    if policy not in POLICIES:
+        die(f"AC_REVIEW_POLICY must be one of {', '.join(POLICIES)}, not '{policy}'")
+    maker_family, maker_source = maker_family_of(os.environ)
     config = Config(order, int(timeout_text),
-                    os.environ.get("AC_AGY_MODEL", "Gemini Neon (Medium)"))
+                    os.environ.get("AC_AGY_MODEL", "Gemini Neon (Medium)"),
+                    maker_family, maker_source, policy,
+                    os.environ.get("AC_CLAUDE_MODEL", "opus"))
     return Run(argv[0], config).review()
 
 

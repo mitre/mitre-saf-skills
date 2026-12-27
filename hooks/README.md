@@ -166,28 +166,41 @@ from substitution at the point of the check.
 ### ac_review_run.py
 
 Runs the **cross-family** reviewer of a full-mode card: a reviewer from another model
-family beside the fresh Claude subagent (design:
-[docs/cross-family-ac-review-design.md](../docs/cross-family-ac-review-design.md)).
+family than the maker's (design:
+[docs/cross-family-ac-review-design.md](../docs/cross-family-ac-review-design.md),
+"Revision of 2026-12-27"). The maker's family is a setting, `AC_MAKER_FAMILY`
+(`anthropic`, `openai` or `google`). With the setting absent, a session inside Claude
+Code (`CLAUDECODE=1`) is taken as `anthropic`, and the run says so; any other session is
+refused until the setting is given. A reviewer of the maker's own family is never run by
+this script.
 It generates the canonical prompt itself with `ac-review-prompt.sh`, runs the first
 usable reviewer CLI in the configured order **read-only** with the verdict schema
 (`ac-review-verdict.schema.json`) enforced, and **writes the verdict itself** from the
 CLI's structured output — the maker never writes or relays it. `--list` prints whether
 each known reviewer is installed, logged in **with the subscription** (Codex: "Logged in
 using ChatGPT"; an API-key login does not count) and has quota (agy: a Gemini line with
-quota left). API-key variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`,
+quota left; the Claude CLI: `claude auth status` reports `loggedIn` with `authMethod`
+`claude.ai`), and its family. API-key variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`,
 `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`) are removed from the reviewer's environment.
 
 | Reviewer | How it runs read-only |
 |---|---|
 | Codex | `codex exec --sandbox read-only --ephemeral -C <repo> --output-schema … -o …`, stdin closed (otherwise it waits for input) |
+| Claude CLI | `claude -p <prompt> --output-format json --json-schema … --restricted --tools Read,Grep,Glob --permission-prompts none --no-session-persistence --strict-mcp-config --add-dir ~/.claude/state/ac-review --model <AC_CLAUDE_MODEL>`, in the repository, stdin closed. From `claude --help` of Claude Code 2.1.358: `--restricted` removes the tools that run commands and ignores the user's, the project's and the local settings files; `--tools` names the built-in tools made available; `--permission-prompts none` denies anything that would prompt. Probed on a throwaway repository on 2026-12-27: the session had Glob, Grep, Read and StructuredOutput only; told to create one file and append to another, it changed neither. The answer is the `structured_output` of the last event, taken only from a result that is a success. |
 | agy | Runs from a fresh, empty temporary folder (`ac-review-agy-*`, outside the repository and outside `~/.claude/state/ac-review`, so none of the script's own files are writable to it; if `TMPDIR` would put it inside a read-only folder the run is refused), with `--sandbox --mode auto --settings <profile>`. The profile grants `read_file` on the repository, `~/.claude/state/ac-review` and the repository's git folders (for a worktree, the shared one too), which agy's sandbox mounts **read-only**; it denies `write_file(*)`, and allows a fixed list of read-only commands while denying interpreters, shells and writers. Probed on a throwaway repository on 2026-12-21: `touch`, redirects, `git config` and `git add` in the repository failed with "Operation not permitted", agy's file tool was refused, and every file was byte-identical afterwards. Pinned to a Gemini model (`AC_AGY_MODEL`); a Claude model is refused. In auto mode a command that matches no rule runs inside the sandbox (no network); plan mode ended headless runs at such a command with no answer. Remaining risk: the agy documentation says auto mode may run a command it judges safe outside the sandbox; none did in the probes, and the deny list is the second line of defence. |
 
 Every git command the script runs turns off fsmonitor and hooks (`-c core.fsmonitor=false
 -c core.hooksPath=/dev/null`), and `git diff` runs with `--no-ext-diff --no-textconv`.
 
-Configuration is by environment only, never per call: `AC_REVIEWERS` (order, default
-`codex,agy`), `AC_AGY_MODEL`, `AC_REVIEW_TIMEOUT` (a positive whole number of seconds;
-anything else is refused). At the time limit the reviewer's whole process group is
+Configuration is by environment only, never per call: `AC_MAKER_FAMILY` (above),
+`AC_REVIEW_POLICY` (`prefer-other`, the default; `require-other`; `same-family`; anything
+else is refused), `AC_REVIEWERS` (order, default `codex,agy,claude`: OpenAI, Google,
+Anthropic), `AC_AGY_MODEL`, `AC_CLAUDE_MODEL` (default `opus`), `AC_REVIEW_TIMEOUT` (a
+positive whole number of seconds; anything else is refused). Under `same-family` the
+script runs no reviewer and records that with exit 3; with no reviewer of another family
+usable it records `cross_family: none` with the reason, also exit 3. Each verdict and
+each line of the log names the reviewer's family, the maker's family and the policy. The
+gate decides which review counts under each policy. At the time limit the reviewer's whole process group is
 stopped. Python standard library only; the macOS system Python (3.9) runs it. The script
 itself calls neither `jq` nor `timeout`; `ac-review-prompt.sh`, which it runs, needs `jq`.
 Every round of a card uses the

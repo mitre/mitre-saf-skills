@@ -19,7 +19,8 @@ import threading
 import time
 
 HOOKS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(HOOKS_DIR, "ac_review_run.py")
+# The mutation check (mutate_ac_review_run.py) points the suite at a mutated copy.
+SCRIPT = os.environ.get("AC_REVIEW_RUN_UNDER_TEST") or os.path.join(HOOKS_DIR, "ac_review_run.py")
 SCHEMA = os.path.join(HOOKS_DIR, "ac-review-verdict.schema.json")
 CARD = "demo-x1.2"
 SAFE = "demo-x1.2"
@@ -146,6 +147,40 @@ printf '{"status":"SUCCESS","response":"x","structured_output":%s}\n' "$verdict"
 exit 0
 """
 
+CLAUDE_STUB = r"""#!/usr/bin/env bash
+rec="$STUB_RECORD_DIR"
+STATE="$HOME/.claude/state/ac-review"
+if [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code)"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  case "${STUB_CLAUDE_AUTH:-subscription}" in
+    subscription) echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}'; exit 0 ;;
+    apikey) echo '{"loggedIn": true, "authMethod": "apiKey", "apiProvider": "firstParty"}'; exit 0 ;;
+    out) echo '{"loggedIn": false}'; exit 1 ;;
+    garbage) echo 'not json'; exit 0 ;;
+  esac
+fi
+echo claude > "$rec/ran"
+printf '%s\n' "$@" > "$rec/args"
+if [ /dev/stdin -ef /dev/null ]; then echo devnull > "$rec/stdin"; else echo other > "$rec/stdin"; fi
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-p" ] && printf '%s' "$a" > "$rec/prompt"
+  prev="$a"
+done
+for v in OPENAI_API_KEY CODEX_API_KEY GEMINI_API_KEY GOOGLE_API_KEY ANTHROPIC_API_KEY; do [ -n "${!v:-}" ] && echo "$v"; done > "$rec/keys"
+verdict=$(node -e "$VERDICT_JS" "$STATE" "$STUB_SAFE" "$STUB_CARD" PASS ok)
+case "${STUB_CLAUDE_MODE:-pass}" in
+  pass) printf '[{"type":"system","subtype":"init","tools":["Glob","Grep","Read","StructuredOutput"]},{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
+  error) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"modelUsage":{"stub-claude-model":{}}}]\n' ;;
+  error_with_answer) printf '[{"type":"result","subtype":"error_during_execution","is_error":true,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
+  odd_subtype) printf '[{"type":"result","subtype":"error_max_turns","is_error":false,"structured_output":%s,"modelUsage":{"stub-claude-model":{}}}]\n' "$verdict" ;;
+  nostructured) printf '[{"type":"result","subtype":"success","is_error":false,"result":"plain text","modelUsage":{"stub-claude-model":{}}}]\n' ;;
+  notjson) echo "this is not JSON" ;;
+  nomodel) printf '[{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"modelUsage":{}}]\n' "$verdict" ;;
+esac
+exit 0
+"""
+
 
 def write_exec(path, text):
     with open(path, "w") as fh:
@@ -153,7 +188,7 @@ def write_exec(path, text):
     os.chmod(path, 0o755)
 
 
-def setup(codex=True, agy=True):
+def setup(codex=True, agy=True, claude=False):
     root = tempfile.mkdtemp(prefix="acrr-")
     hooks = os.path.join(root, "hooks")
     os.makedirs(hooks)
@@ -174,6 +209,8 @@ def setup(codex=True, agy=True):
         write_exec(os.path.join(bindir, "codex"), CODEX_STUB)
     if agy:
         write_exec(os.path.join(bindir, "agy"), AGY_STUB)
+    if claude:
+        write_exec(os.path.join(bindir, "claude"), CLAUDE_STUB)
     repo = os.path.join(root, "repo")
     os.makedirs(repo)
     subprocess.run(["git", "init", "-q", repo], check=True)
@@ -197,8 +234,10 @@ def run(args, root, hooks, bindir, repo, rec, env_extra=None):
         "STUB_SAFE": SAFE,
         "STUB_CARD": CARD,
         "VERDICT_JS": VERDICT_JS,
+        "AC_MAKER_FAMILY": "anthropic",
     }
     env.update(env_extra or {})
+    env = {key: value for key, value in env.items() if value is not None}
     # stdin is a pipe here, never /dev/null, so a reviewer only sees /dev/null when the
     # script closes stdin itself.
     proc = subprocess.run(["python3", os.path.join(hooks, "ac_review_run.py")] + args, cwd=repo,
@@ -280,9 +319,12 @@ def codex_pass_writes_verdict():
     assert verdict["reviewers_checked"] == {"codex": "usable"}, verdict["reviewers_checked"]
     assert verdict["criteria_sha256"] == sha(os.path.join(state, f"{SAFE}.criteria.md"))
     assert verdict["diff_sha256"] == sha(os.path.join(state, f"{SAFE}.diff"))
-    # One tab-separated line: verdict, diff hash, reviewer, criteria hash, CLI version, model.
+    # One tab-separated line: verdict, diff hash, reviewer, criteria hash, CLI version, model,
+    # then (since the revision of 2026-12-27) the reviewer's family, the maker's family and
+    # the policy. The first six fields and their order are unchanged.
     assert log_fields(state) == [["PASS", verdict["diff_sha256"], "codex", verdict["criteria_sha256"],
-                                  "codex-cli 9.9.9", verdict["model"]]], log_fields(state)
+                                  "codex-cli 9.9.9", verdict["model"],
+                                  "openai", "anthropic", "prefer-other"]], log_fields(state)
     raws = [f for f in os.listdir(state) if f.startswith(f"{SAFE}.xfamily.raw.")]
     assert raws, os.listdir(state)
     assert os.path.getsize(os.path.join(state, raws[0])) > 0, raws
@@ -857,6 +899,221 @@ def invalid_timeout_is_refused():
         assert "AC_REVIEW_TIMEOUT" in proc.stderr, (value, proc.stderr)
         assert not os.path.exists(os.path.join(rec, "ran")), value
         assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.reviewer")), value
+
+
+def verdict_of(state):
+    return json.loads(read(os.path.join(state, f"{SAFE}.xfamily.verdict.json")))
+
+
+@case
+def openai_maker_never_gets_codex():
+    """Maker family openai, only codex usable: codex is not run and none is recorded."""
+    root, hooks, bindir, repo, rec = setup(agy=False)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "openai"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    assert not os.path.exists(os.path.join(rec, "ran")), "codex ran for an openai maker"
+    verdict = verdict_of(state)
+    assert verdict["cross_family"] == "none", verdict
+    assert verdict["maker_family"] == "openai", verdict
+    assert verdict["skipped_same_family"] == ["codex"], verdict
+    assert "codex" not in verdict["reviewers_checked"], verdict
+
+
+@case
+def openai_maker_gets_the_next_family():
+    """Maker family openai, codex and agy usable: agy reviews, though codex is first in the order."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "openai"})
+    assert proc.returncode == 0, proc.stderr
+    assert read(os.path.join(rec, "ran")).strip() == "agy"
+    verdict = verdict_of(state)
+    assert verdict["reviewer"] == "agy" and verdict["reviewer_family"] == "google", verdict
+    assert verdict["maker_family"] == "openai", verdict
+
+
+@case
+def unknown_maker_family_is_refused():
+    """AC_MAKER_FAMILY outside the three names: exit 2 naming them, nothing runs."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "meta"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    for name in ("anthropic", "openai", "google"):
+        assert name in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(rec, "ran"))
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def maker_family_that_cannot_be_told_is_refused():
+    """No AC_MAKER_FAMILY and no known harness: exit 2 naming the setting, nothing runs."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": None})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "AC_MAKER_FAMILY" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(rec, "ran"))
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def claude_code_harness_means_anthropic():
+    """No setting, but the session runs inside Claude Code: the family is anthropic, and the run says so."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra={"AC_MAKER_FAMILY": None, "CLAUDECODE": "1"})
+    assert proc.returncode == 0, proc.stderr
+    verdict = verdict_of(state)
+    assert verdict["maker_family"] == "anthropic", verdict
+    assert verdict["maker_family_source"] == "detected: Claude Code (CLAUDECODE=1)", verdict
+    assert "Claude Code" in proc.stderr and "anthropic" in proc.stderr, proc.stderr
+
+
+@case
+def the_setting_wins_over_the_harness():
+    """AC_MAKER_FAMILY=openai inside Claude Code: the setting decides."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra={"AC_MAKER_FAMILY": "openai", "CLAUDECODE": "1"})
+    assert proc.returncode == 0, proc.stderr
+    verdict = verdict_of(state)
+    assert verdict["maker_family"] == "openai" and verdict["reviewer"] == "agy", verdict
+    assert verdict["maker_family_source"] == "setting AC_MAKER_FAMILY", verdict
+
+
+@case
+def claude_reviews_for_an_openai_maker():
+    """The Claude CLI as reviewer: read-only options, the canonical prompt, the verdict from its structured answer."""
+    root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "openai"})
+    assert proc.returncode == 0, proc.stderr
+    verdict = verdict_of(state)
+    assert verdict["overall_verdict"] == "PASS", verdict
+    assert verdict["reviewer"] == "claude" and verdict["reviewer_family"] == "anthropic", verdict
+    assert verdict["model"] == "stub-claude-model", verdict
+    assert verdict["cli_version"] == "9.9.9 (Claude Code)", verdict
+    assert read_bytes(os.path.join(rec, "prompt")) == generator_output(hooks, root)
+    args = read(os.path.join(rec, "args")).splitlines()
+    for flag in ("-p", "--restricted", "--no-session-persistence", "--strict-mcp-config"):
+        assert flag in args, (flag, args)
+    assert args[args.index("--tools") + 1] == "Read,Grep,Glob", args
+    assert args[args.index("--permission-prompts") + 1] == "none", args
+    assert args[args.index("--output-format") + 1] == "json", args
+    assert json.loads(args[args.index("--json-schema") + 1]) == json.loads(read(SCHEMA)), args
+    assert os.path.realpath(args[args.index("--add-dir") + 1]) == os.path.realpath(state), args
+    assert args[args.index("--model") + 1] == "opus", args
+    assert read(os.path.join(rec, "stdin")).strip() == "devnull"
+    assert read(os.path.join(rec, "keys")).strip() == ""
+
+
+@case
+def claude_is_never_the_reviewer_of_a_claude_maker():
+    """Maker family anthropic, only the Claude CLI usable: it is not run and none is recorded."""
+    root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec)
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    assert not os.path.exists(os.path.join(rec, "ran")), "claude ran for an anthropic maker"
+    assert verdict_of(state)["skipped_same_family"] == ["claude"]
+
+
+@case
+def claude_api_key_login_is_not_usable():
+    """The Claude CLI logged in with an API key is a paid API, not a subscription: not usable."""
+    ctx = setup(codex=False, agy=False, claude=True)
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "apikey"})
+    assert proc.returncode == 0, proc.stderr
+    assert "claude: not logged in with a subscription (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    # The exact line: "not logged in" is also the start of the status above.
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "out"})
+    assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    proc, _ = run(["--list"], *ctx, env_extra={"STUB_CLAUDE_AUTH": "garbage"})
+    assert "claude: not logged in (anthropic)" in proc.stdout.splitlines(), proc.stdout
+    proc, _ = run(["--list"], *ctx)
+    assert "claude: usable (anthropic)" in proc.stdout.splitlines(), proc.stdout
+
+
+@case
+def each_bad_claude_answer_records_nothing():
+    """An error result (also one that carries an answer), a result that is not a success, no structured
+    answer, output that is not JSON, or no model named: exit 2, no verdict."""
+    for mode in ("error", "error_with_answer", "odd_subtype", "nostructured", "notjson", "nomodel"):
+        root, hooks, bindir, repo, rec = setup(codex=False, agy=False, claude=True)
+        proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                          env_extra={"AC_MAKER_FAMILY": "openai", "STUB_CLAUDE_MODE": mode})
+        assert proc.returncode == 2, (mode, proc.returncode, proc.stderr)
+        assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json")), mode
+
+
+@case
+def unknown_policy_is_refused():
+    """AC_REVIEW_POLICY outside the three names: exit 2 naming them, nothing runs."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_REVIEW_POLICY": "strict"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    for name in ("prefer-other", "require-other", "same-family"):
+        assert name in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(rec, "ran"))
+
+
+@case
+def policy_default_is_prefer_other_and_is_recorded():
+    """No AC_REVIEW_POLICY: prefer-other, named in the verdict and in the log line."""
+    ctx = setup()
+    proc, state = run([CARD], *ctx)
+    assert proc.returncode == 0, proc.stderr
+    verdict = verdict_of(state)
+    assert verdict["policy"] == "prefer-other", verdict
+    assert verdict["reviewer_family"] == "openai" and verdict["maker_family"] == "anthropic", verdict
+    assert log_fields(state)[0][6:] == ["openai", "anthropic", "prefer-other"], log_fields(state)
+
+
+@case
+def policy_same_family_starts_no_reviewer():
+    """AC_REVIEW_POLICY=same-family: no reviewer runs, and the record says the policy chose that."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_REVIEW_POLICY": "same-family"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    assert not os.path.exists(os.path.join(rec, "ran"))
+    verdict = verdict_of(state)
+    assert verdict["overall_verdict"] == "NONE" and verdict["cross_family"] == "none", verdict
+    assert verdict["policy"] == "same-family", verdict
+    assert verdict["reason"] == "the policy is same-family: no reviewer of another family is run", verdict
+    assert verdict["reviewers_checked"] == {}, verdict
+
+
+@case
+def policy_require_other_with_none_usable_writes_no_pass():
+    """AC_REVIEW_POLICY=require-other and no reviewer usable: non-zero exit, the record is not a PASS."""
+    ctx = setup(codex=False, agy=False)
+    proc, state = run([CARD], *ctx, env_extra={"AC_REVIEW_POLICY": "require-other"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    verdict = verdict_of(state)
+    assert verdict["overall_verdict"] == "NONE" and verdict["policy"] == "require-other", verdict
+    assert verdict["reason"] == "no reviewer of another family is usable", verdict
+    assert "require-other" in proc.stderr, proc.stderr
+
+
+@case
+def locked_reviewer_of_the_makers_family_is_refused():
+    """A card first reviewed by codex, then run with maker family openai: refused, no other reviewer."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec)
+    assert proc.returncode == 0, proc.stderr
+    os.remove(os.path.join(rec, "ran"))
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_MAKER_FAMILY": "openai"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "maker's family" in proc.stderr and "codex" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(rec, "ran")), "a reviewer ran in the refused round"
+    assert verdict_of(state)["reviewer"] == "codex", "the first round's verdict was replaced"
+
+
+@case
+def list_names_each_family():
+    """--list: every reviewer of the table with its family."""
+    ctx = setup(claude=True)
+    proc, _ = run(["--list"], *ctx)
+    assert proc.returncode == 0, proc.stderr
+    assert "codex: usable (openai)" in proc.stdout, proc.stdout
+    assert "agy: usable (google)" in proc.stdout, proc.stdout
+    assert "claude: usable (anthropic)" in proc.stdout, proc.stdout
 
 
 def main(names):
