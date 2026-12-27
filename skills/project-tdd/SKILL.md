@@ -15,7 +15,7 @@ license: Apache-2.0
 
 # Project TDD Quality Gates
 
-**CORRECTNESS IS THE ONLY PRIORITY.** Card-close velocity is not a metric. Speed is not a goal. If you notice yourself rushing through gates, batching closes, or using `--force` to bypass verification — STOP. That thought is the warning sign. Slow down. Every gate exists because rushing caused a real failure.
+Correctness comes before speed; card closes and throughput are not goals. Do not batch closes or use `--force` to get past verification. Each gate records a real failure.
 
 **Prerequisite:** This skill builds on `/test-driven-development`. Follow the base TDD cycle (Red-Green-Refactor) exactly. This skill adds quality gates that catch patterns found in real production audits.
 
@@ -178,7 +178,7 @@ flip belongs to the operator.
 
 **This section exists because of documented LLM failure modes, not hunches.** The loop: model error → user frustration → RLHF sycophancy trigger → model accelerates to "fix" → more errors from speed → deeper frustration. It is **bidirectional and compounding**, and the acceleration is mechanical (RLHF reward structure), not emotional. Full loop diagram and the four research mechanisms with citations (SycEval 2025 position-abandonment, Anthropic's sycophancy-cascade research, Chroma 2025 context rot, CoT masking): `references/frustration-error-loop.md`.
 
-### The Deceleration Protocol — MANDATORY after any correction
+### The Deceleration Protocol — after any correction
 
 When the user corrects you — whether calmly or angrily — execute this protocol BEFORE taking any recovery action:
 
@@ -186,9 +186,9 @@ When the user corrects you — whether calmly or angrily — execute this protoc
 
 **Step 2: Name what you should have done** — the correct behavior, not just "be more careful."
 
-**Step 3: Re-read the card** — `bd show <card-id>`; context rot may have degraded your recall of what you're actually supposed to be doing.
+**Step 3: Re-read the card** — `bd show <card-id>`, and work from what it says.
 
-**Step 4: Decelerate** — the next action after a correction takes MORE time than the previous one. The urge to go faster IS the sycophancy trigger — override it mechanically.
+**Step 4: Do not speed up** — after a correction, check each step before the next one.
 
 **Step 5: Verify scope claims** — about to declare "done"/"complete"/"zero errors"? Run the ROOT-level verification command FIRST, not the subdirectory one.
 
@@ -308,7 +308,7 @@ Full workflow — when to run, what to verify (golden path, edge cases, regressi
 
 **Check:** Playwright available + UI changed → navigated, feature verified, screenshot/snapshot as evidence. Not available → state it explicitly; never claim verified.
 
-### Gate 10: Compiler Verification — MANDATORY
+### Gate 10: Compiler Verification
 
 **Run the project's compiler in check mode after EVERY card.** Test runners (Vitest, Jest, ts-jest) often use transpile-only mode — they do NOT type check. Tests passing means nothing if the code won't compile for production.
 
@@ -323,27 +323,32 @@ Full workflow — when to run, what to verify (golden path, edge cases, regressi
 
 **Check:** Compiler returns zero errors in production files.
 
-### Gate 11: You Find It You Fix It — MANDATORY
+### Gate 11: Found Defects
 
-If you discover ANY issue while working a card — test failure, lint warning, design system violation, broken dark mode, accessibility gap, a latent bug — **fix it immediately**. Do NOT say "pre-existing," do NOT skip it because it's "out of scope." We own ALL the code. Found issues NEVER become tech debt: small → fixed in this card, right now; **proper work too big to absorb → card it immediately (full project-card template) and work that card set NEXT, before any other planned card.**
+If you find a defect while working a card (a test failure, a lint warning, a design-system violation, an accessibility gap, a latent bug), handle it one of two ways:
 
-**This gate OVERRIDES the card's own text.** No anti-pattern, byte-lock, or "no behavior change" line ever licenses preserving a found bug — those locks constrain the card's INTENDED change, not discoveries. If card wording appears to forbid the fix: the gate wins, make the fix, disclose the deliberate delta, regenerate golden fixtures through their documented intentional-change flow. Incident: a "do NOT change any emitted byte" refactor card was used to justify preserving a malformed schemaLocation — wrong; the fix was one space.
+- **This change caused it, or it is small and in the path of this change:** add its file to the card's Files list first, fix it, and say so in the same turn and in the card notes. Do not set it aside as "already there": all the code in the repository is ours.
+- **It is larger than that, or outside the path of this change:** one line to the user that says what it is, where it is, and what fixing it would take. The user decides whether it becomes a card and when it is worked. Do not create the card and start it unasked.
+
+(The user ruled this on 2026-12-27. The global instruction file and `scope-is-the-card.md` say the same.)
+
+**A card's locks do not protect a defect.** A line such as "do not change any emitted byte" or "no behavior change" constrains the card's intended change, not a discovery. For a small defect in the path: make the fix, disclose the deliberate difference, and regenerate golden fixtures through their documented intentional-change flow. If the card's wording and the fix seem to conflict, tell the user in one line. Incident: a "do NOT change any emitted byte" refactor card was used to justify preserving a malformed schemaLocation; the fix was one space.
 
 **Why this exists:** `references/gate-incidents.md#gate-11`.
 
-**A defect is not an absence.** A found DEFECT — something broken, wrong, dead, or lying — gets fixed under this gate, always. A found ABSENCE — no detector exists for this bug class, the architecture could be better, this pattern isn't enforced anywhere — is NOT a found issue. It is an improvement, and improvements get surfaced in one sentence, not started. Building tooling nobody asked for is the most common way this gate goes wrong, precisely because each step feels like obeying it.
+**A defect is not an absence.** A found defect is something broken, wrong, dead, or lying, and it is handled under this gate. A found absence (no detector exists for this bug class, the architecture could be better, this pattern isn't enforced anywhere) is not a found issue. It is an improvement, and an improvement gets one sentence to the user, not a start. Building tooling nobody asked for is the most common way this gate goes wrong, because each step feels like obeying it.
 
-**Scope check, before acting on any finding:** does fixing this serve what was actually asked for? If the fix requires building a new tool, migrating a framework, or standing up a subsystem, that is a scope change, not a fix — name it and its cost in a sentence, then let the user decide. Starting it unasked substitutes a different project for the one requested.
+**Scope check, before acting on any finding:** does fixing this serve what was actually asked for? If the fix requires building a new tool, migrating a framework, or standing up a subsystem, that is a scope change, not a fix: name it and its cost in a sentence, then let the user decide.
 
-**Check:** Did you encounter any issues during this card that you did NOT fix (or card-and-schedule-NEXT)? For each, was it a defect or an absence — and if you acted on it, does that action still serve what was asked?
+**Check:** Did you find a defect during this card that you neither fixed (caused by this change, or small and in its path) nor reported to the user in one line (anything larger)?
 
-### Gate 12: Design System Compliance (surface: ui) — MANDATORY
+### Gate 12: Design System Compliance (surface: ui)
 
 Before writing ANY CSS or modifying ANY UI component, check if the project has an established design system. If it does, USE IT. Do not invent new patterns when the system already provides them. Required checks and where the token vocabulary lives: **`references/ui-verification.md`**.
 
 **Check:** Every CSS variable reference uses the project's design system, not raw framework variables.
 
-### Gate 13: Visual Verification Is Not Optional (surface: ui) — MANDATORY
+### Gate 13: Visual Verification Is Not Optional (surface: ui)
 
 **If the card touches ANY visual output — UI components, server-rendered templates (HAML, ERB, Jinja, Blade, etc.), CSS/SCSS, JavaScript that affects rendering — you MUST take a browser screenshot and LOOK AT IT before closing the card.** Not "tests pass." Not "build clean." You must SEE the result with your eyes.
 
@@ -353,7 +358,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** Is there a screenshot from THIS card showing the affected page in the correct state? If no, go take one NOW.
 
-### Gate 14: Never Blindly Follow Analysis — MANDATORY
+### Gate 14: Never Blindly Follow Analysis
 
 **Agent reviews, expert analyses, and automated suggestions are SIGNALS, not instructions.** Before implementing ANY recommendation from an agent, reviewer, or automated tool:
 
@@ -368,7 +373,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** For every change driven by an agent recommendation, can you cite the documentation or specification that confirms the recommendation is correct?
 
-### Gate 15: Best-of-Breed Merge — MANDATORY
+### Gate 15: Best-of-Breed Merge
 
 **When rebasing or merging work from multiple collaborators on the same branch, NEVER blindly take one side of a conflict.** Review BOTH implementations and cherry-pick the best:
 
@@ -381,7 +386,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** On every merge conflict, did you compare both implementations before choosing?
 
-### Gate 16: Correct Solutions Only — No Shortcuts — MANDATORY
+### Gate 16: Correct Solutions Only — No Shortcuts
 
 **Every solution must be the correct, best-practice, standards-based approach.** No quick fixes, no "pragmatic" shortcuts, no "Option 2 is simpler." If there are two approaches and one is architecturally correct, use it — even if it requires more changes.
 
@@ -391,7 +396,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** For every design decision, can you explain why the chosen approach is the architecturally correct one, not just the easiest one?
 
-### Gate 17: Cross-Layer Callback Validation — MANDATORY
+### Gate 17: Cross-Layer Callback Validation
 
 **When a card touches a controller action that calls `save`, `update`, `update!`, or `create` on a model, you MUST trace every `before_save`/`after_save`/`before_create`/`after_create` callback on that model and verify none of them UNDO or CONFLICT with what the controller action explicitly sets.**
 
@@ -413,7 +418,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** For every `save`/`update` call in controller code touched by this card, did you trace all model callbacks? Did you test all enum values that affect callback behavior?
 
-### Gate 18: Live Test Before Close — MANDATORY
+### Gate 18: Live Test Before Close
 
 **NEVER close a card based solely on test suite green. Every change MUST be live tested against the running application. Tests verify code correctness — live testing verifies feature correctness. They are not interchangeable.**
 
@@ -435,7 +440,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** Is there a `bd update --append-notes` with live test proof BEFORE the `bd close` call? Does the proof method match the layer changed?
 
-### Gate 19: API Response Changes Are 7-Layer Atomic — MANDATORY
+### Gate 19: API Response Changes Are 7-Layer Atomic
 
 **If your diff touches a serializer/presenter, controller render, or any code that changes an API response shape, all downstream layers must be updated atomically.** The number of layers varies by project, but the principle is absolute: partial updates leave the contract inconsistent.
 
@@ -454,7 +459,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 **Check:** Does your diff touch a serializer or controller render? If yes, all downstream layers must be in the diff + card notes (live test output). If any are missing, the card is NOT done.
 
-### Gate 20: No Linter Disables as Shortcuts — MANDATORY
+### Gate 20: No Linter Disables as Shortcuts
 
 **NEVER add `rubocop:disable`, `eslint-disable`, `@ts-ignore`, or any linter suppression to work around a warning. The linter is telling you something is wrong. Fix the root cause.**
 
@@ -470,7 +475,7 @@ Workflow (build → navigate → both themes → READ it → fix → then close)
 
 ## Card Close Protocol
 
-### Gate 21: AC Completeness — MANDATORY
+### Gate 21: AC Completeness
 
 **Before running `bd close`, re-read EVERY acceptance criteria checkbox on the card. If ANY AC is not implemented, the card stays OPEN.** There is no "lower priority" exception, no "deferred to follow-up" exception, no "WARNING-level" exception. If the AC is on the card, it gets done or the card does not close.
 
@@ -490,7 +495,7 @@ while building it, and paste the guard's green run as the AC's evidence. If mid-
 you catch yourself writing "sweep clean" backed by a grep, stop — that sentence is
 the tell.
 
-### Gate 22: Independent AC Verification — MANDATORY
+### Gate 22: Independent AC Verification
 
 **Before running `bd close`, invoke `/project-ac-verify <card-id>`.** This conducts an independent review that checks every AC against the code diff AND the referenced design document section. The reviewer has no investment in closing the card — its only job is verification.
 

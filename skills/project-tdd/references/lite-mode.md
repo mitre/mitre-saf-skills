@@ -24,7 +24,7 @@ found nothing, and keeps full mode exactly where it has caught real defects.
 TDD red-green for all behavior changes · compiler/vet clean (Gate 10) · lint
 zero issues, zero disables (Gate 20) · tests green · live/parity verification
 matching the layer changed (Gate 18) · Gate 21 AC-completeness with evidence ·
-no type bypasses (Gate 3) · you-find-it-you-fix-it (Gate 11) · commit at card
+no type bypasses (Gate 3) · found defects (Gate 11) · commit at card
 close, push only on the user's word.
 
 ## What lite DROPS — the second assurance layer and its ceremony
