@@ -14,6 +14,7 @@ The reviewer is chosen by configuration only, never per call (no reviewer shoppi
   AC_MAKER_FAMILY     the model family of the maker: anthropic, openai or google. With
                       the setting absent, a session inside Claude Code (CLAUDECODE=1) is
                       anthropic; any other session is refused until the setting is given.
+                      A setting that names another family inside Claude Code is refused.
                       A reviewer of the maker's own family is never run here.
   AC_REVIEW_POLICY    prefer-other (default), require-other or same-family. Under
                       same-family this script runs no reviewer and records that. The gate
@@ -506,6 +507,7 @@ class Run:
         self.crit_sha = ""
         self.diff_sha = ""
         self.skipped: List[str] = []
+        self.left_out: List[str] = []
 
     def state_path(self, suffix: str) -> str:
         """A path for this card in the state folder."""
@@ -594,6 +596,9 @@ class Run:
                     f"is {state} now; every round uses the same reviewer, so no other reviewer "
                     "is run")
             return previous, {previous: state}
+        if not any(REVIEWER_FAMILY[name] != self.config.maker_family for name in self.config.order):
+            die(f"AC_REVIEWERS ({','.join(self.config.order)}) names no reviewer outside the "
+                f"maker's family ({self.config.maker_family}); nothing is recorded")
         checked: Dict[str, str] = {}
         for name in self.config.order:
             if REVIEWER_FAMILY[name] == self.config.maker_family:
@@ -603,6 +608,11 @@ class Run:
             checked[name] = status_of(name)
             if checked[name] == "usable":
                 return name, checked
+        # "None usable" must not hide a reviewer that the order left out: name each one.
+        self.left_out = [name for name in KNOWN_REVIEWERS
+                         if name not in self.config.order
+                         and REVIEWER_FAMILY[name] != self.config.maker_family
+                         and status_of(name) == "usable"]
         return "", checked
 
     def lock(self, reviewer: str) -> None:
@@ -642,6 +652,7 @@ class Run:
             "card_id": self.card, "overall_verdict": "NONE", "cross_family": "none",
             "criteria_sha256": self.crit_sha, "diff_sha256": self.diff_sha,
             "reviewers_checked": checked, "written_by": NAME, "reason": reason,
+            "usable_left_out": self.left_out,
         }
         record.update(self.settings_record())
         self.write_verdict(record)
@@ -740,11 +751,19 @@ class Run:
         """Run the review and record its verdict; return the exit status."""
         self.prepare()
         if self.config.policy == "same-family":
+            previous = self.previous_reviewer()
+            if previous:
+                die(f"{self.card} was reviewed by {previous} in an earlier round; the policy "
+                    "same-family cannot replace that review, so nothing is recorded")
             return self.record_none(
                 {}, "the policy is same-family: no reviewer of another family is run")
         reviewer, checked = self.choose()
         if not reviewer:
-            return self.record_none(checked, "no reviewer of another family is usable")
+            reason = "no reviewer of another family is usable"
+            if self.left_out:
+                reason = ("no reviewer of another family in AC_REVIEWERS is usable; usable and "
+                          "left out of AC_REVIEWERS: " + ", ".join(self.left_out))
+            return self.record_none(checked, reason)
         if reviewer == "agy" and not self.config.agy_model.startswith("Gemini "):
             die(f"AC_AGY_MODEL must be a Gemini model, not '{self.config.agy_model}': the "
                 "cross-family reviewer must not share the maker's family")
@@ -853,11 +872,16 @@ def maker_family_of(environment: "os._Environ[str]") -> Tuple[str, str]:
     reviewer of the maker's own family is never taken for one of another family.
     """
     setting = environment.get("AC_MAKER_FAMILY")
+    inside_claude_code = environment.get("CLAUDECODE") == "1"
+    if setting is not None and setting not in FAMILIES:
+        die(f"AC_MAKER_FAMILY must be one of {', '.join(FAMILIES)}, not '{setting}'")
+    if inside_claude_code and setting is not None and setting != "anthropic":
+        # Otherwise a Claude maker could name another family and be reviewed by the Claude CLI.
+        die(f"AC_MAKER_FAMILY is '{setting}', but this session runs inside Claude Code "
+            "(CLAUDECODE=1), whose maker is of the anthropic family; nothing is run")
     if setting is not None:
-        if setting not in FAMILIES:
-            die(f"AC_MAKER_FAMILY must be one of {', '.join(FAMILIES)}, not '{setting}'")
         return setting, "setting AC_MAKER_FAMILY"
-    if environment.get("CLAUDECODE") == "1":
+    if inside_claude_code:
         print(f"{NAME.rsplit('.', 1)[0].replace('_', '-')}: AC_MAKER_FAMILY is not set; this "
               "session runs inside Claude Code (CLAUDECODE=1), so the maker's family is "
               "anthropic", file=sys.stderr)

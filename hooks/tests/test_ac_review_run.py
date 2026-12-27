@@ -968,15 +968,76 @@ def claude_code_harness_means_anthropic():
 
 
 @case
-def the_setting_wins_over_the_harness():
-    """AC_MAKER_FAMILY=openai inside Claude Code: the setting decides."""
+def a_setting_that_agrees_with_the_harness_is_the_source():
+    """AC_MAKER_FAMILY=anthropic inside Claude Code: accepted, and the record names the setting."""
     root, hooks, bindir, repo, rec = setup()
     proc, state = run([CARD], root, hooks, bindir, repo, rec,
-                      env_extra={"AC_MAKER_FAMILY": "openai", "CLAUDECODE": "1"})
+                      env_extra={"AC_MAKER_FAMILY": "anthropic", "CLAUDECODE": "1"})
     assert proc.returncode == 0, proc.stderr
     verdict = verdict_of(state)
-    assert verdict["maker_family"] == "openai" and verdict["reviewer"] == "agy", verdict
+    assert verdict["maker_family"] == "anthropic" and verdict["reviewer"] == "codex", verdict
     assert verdict["maker_family_source"] == "setting AC_MAKER_FAMILY", verdict
+
+
+@case
+def a_setting_that_contradicts_the_harness_is_refused():
+    """AC_MAKER_FAMILY=openai inside Claude Code: refused, so the Claude CLI cannot pass as another family."""
+    root, hooks, bindir, repo, rec = setup(claude=True)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra={"AC_MAKER_FAMILY": "openai", "CLAUDECODE": "1"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "CLAUDECODE" in proc.stderr and "anthropic" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(rec, "ran")), "a reviewer ran"
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def same_family_never_replaces_an_earlier_verdict():
+    """A codex FAIL, then a round under same-family: refused, and the FAIL stands."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"STUB_MODE": "fail"})
+    assert proc.returncode == 1, (proc.returncode, proc.stderr)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_REVIEW_POLICY": "same-family"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "codex" in proc.stderr and "same-family" in proc.stderr, proc.stderr
+    verdict = verdict_of(state)
+    assert verdict["overall_verdict"] == "FAIL" and verdict["reviewer"] == "codex", verdict
+
+
+@case
+def an_order_with_no_other_family_is_refused():
+    """AC_REVIEWERS names only reviewers of the maker's family: exit 2, nothing is recorded as "none"."""
+    root, hooks, bindir, repo, rec = setup(claude=True)
+    proc, state = run([CARD], root, hooks, bindir, repo, rec, env_extra={"AC_REVIEWERS": "claude"})
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert "AC_REVIEWERS" in proc.stderr, proc.stderr
+    assert not os.path.exists(os.path.join(state, f"{SAFE}.xfamily.verdict.json"))
+
+
+@case
+def none_names_a_usable_reviewer_left_out_of_the_order():
+    """codex in the order is logged out, agy is usable but left out: the record of none says so."""
+    root, hooks, bindir, repo, rec = setup()
+    proc, state = run([CARD], root, hooks, bindir, repo, rec,
+                      env_extra={"AC_REVIEWERS": "codex", "STUB_CODEX_LOGIN": "1"})
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    assert not os.path.exists(os.path.join(rec, "ran"))
+    verdict = verdict_of(state)
+    assert verdict["usable_left_out"] == ["agy"], verdict
+    assert verdict["reason"] == ("no reviewer of another family in AC_REVIEWERS is usable; "
+                                 "usable and left out of AC_REVIEWERS: agy"), verdict
+    assert verdict["reviewers_checked"] == {"codex": "not logged in"}, verdict
+
+
+@case
+def none_with_nothing_left_out_says_so():
+    """No reviewer of another family installed at all: the record of none lists nothing left out."""
+    ctx = setup(codex=False, agy=False)
+    proc, state = run([CARD], *ctx)
+    assert proc.returncode == 3, (proc.returncode, proc.stderr)
+    verdict = verdict_of(state)
+    assert verdict["usable_left_out"] == [], verdict
+    assert verdict["reason"] == "no reviewer of another family is usable", verdict
 
 
 @case

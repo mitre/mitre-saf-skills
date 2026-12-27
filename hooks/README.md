@@ -200,7 +200,12 @@ positive whole number of seconds; anything else is refused). Under `same-family`
 script runs no reviewer and records that with exit 3; with no reviewer of another family
 usable it records `cross_family: none` with the reason, also exit 3. Each verdict and
 each line of the log names the reviewer's family, the maker's family and the policy. The
-gate decides which review counts under each policy. At the time limit the reviewer's whole process group is
+gate decides which review counts under each policy. Three refusals keep the record honest:
+a setting that names another family inside Claude Code is refused (a Claude maker cannot
+be reviewed by the Claude CLI as "another family"); an order that names no reviewer
+outside the maker's family is refused; and `same-family` never replaces a review that a
+card already has. A record of "none" names every usable reviewer that the order left out
+(`usable_left_out`). At the time limit the reviewer's whole process group is
 stopped. Python standard library only; the macOS system Python (3.9) runs it. The script
 itself calls neither `jq` nor `timeout`; `ac-review-prompt.sh`, which it runs, needs `jq`.
 Every round of a card uses the
