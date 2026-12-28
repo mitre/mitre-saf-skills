@@ -178,8 +178,11 @@ One reviewer decides a card, and it must be independent of the maker (the model 
 the work). Which reviewer runs is not the maker's choice for one card: it follows from two
 settings that the owner of the machine makes once.
 
-**The two settings.** Put them in the `env` section of the Claude Code settings file
-(`~/.claude/settings.json`), so that the gate hook and every session see the same values:
+**The two settings.** In Claude Code, put them in the `env` section of the settings file
+(`~/.claude/settings.json`), so that the gate hook and every session see the same values.
+In another harness (a Codex or agy session), set them as variables of the shell that starts
+the session, for example in the shell's profile: the runner reads them from the environment
+of its own process, and outside Claude Code it refuses to run without `AC_MAKER_FAMILY`.
 
 | Setting | Values | Meaning |
 |---|---|---|
@@ -224,7 +227,7 @@ write or relay a verdict, or trim the artifact the generator made.
 (Tier 1, flap). Report the open findings; do not start another round to get a PASS.
 
 **The harness's own reviewer** (policy `same-family`, and the fallback of `prefer-other`).
-Conduct a SINGLE independent review with this prompt structure. If your environment supports subagent delegation, run this as a separate agent session for full isolation. Otherwise, conduct the review in the current session — the key requirement is independence of judgment, not a separate process. The spawn rules below (model, effort, agent type, lifecycle) apply to this reviewer only; the runner sets its own.
+Conduct a SINGLE independent review in a FRESH agent session: a subagent or a separate session that has not seen the maker's work. The maker never reviews its own card in its own session. If the environment has no way to start a fresh session, stop, leave the gate open and tell the owner; do not write a verdict. The reviewer is given the canonical prompt that `ac-review-prompt.sh` generates, unchanged; the structure below shows what that prompt holds, and is not a form for the maker to fill in. The spawn rules below (model, effort, agent type, lifecycle) apply to this reviewer only; the runner sets its own.
 
 ```
 You are an independent AC reviewer. Your ONLY job is to verify whether 
