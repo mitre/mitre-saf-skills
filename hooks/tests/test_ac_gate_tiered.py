@@ -366,6 +366,14 @@ def _(state):
     got, why = resolve(state, "require-other")
     assert got == "DENY", f"got {got}"
     assert "anthropic" in why and "maker" in why, why[:200]
+    # The name of the maker's own reviewer under another family's label, and an unknown name.
+    for reviewer, family in (("claude", "openai"), ("codex", "google"), ("grok", "openai")):
+        other_family_verdict(state, reviewer=reviewer, family=family)
+        got, why = resolve(state, "require-other")
+        assert got == "DENY" and reviewer in why, f"{reviewer}/{family}: {got}: {why[:200]}"
+    other_family_verdict(state, reviewer="agy", family="google")
+    got, why = resolve(state, "require-other")
+    assert got == "ALLOW", f"agy of the google family is a reviewer of another family: {why[:200]}"
 
 
 @case("15. the reviewer that counts: FAIL, stale and missing each deny and name which")
@@ -424,6 +432,21 @@ def _(state):
     assert got == "ALLOW", f"got {got}: {why[:200]}"
     line = ledger_text(state)
     assert "same_family=yes" in line and "reviewer=harness" in line, line
+    path = os.path.join(state, "CARD-1.xfamily.verdict.json")
+    for key, value in (("reviewer", "codex"), ("reviewer_family", "openai"), ("cross_family", "codex"),
+                       ("reviewers_checked", {"codex": "usable", "agy": "not installed"})):
+        other_family_verdict(state, verdict="NONE", policy="prefer-other")
+        record = json.load(open(path))
+        record[key] = value
+        json.dump(record, open(path, "w"))
+        got, why = resolve(state, "prefer-other")
+        assert got == "DENY" and "contradicts" in why, f"{key}: {got}: {why[:200]}"
+    other_family_verdict(state, verdict="NONE", policy="prefer-other")
+    record = json.load(open(path))
+    record["reviewers_checked"] = {"codex": "not logged in", "agy": "not installed"}
+    json.dump(record, open(path, "w"))
+    got, why = resolve(state, "prefer-other")
+    assert got == "ALLOW", f"a record of none whose checks name no usable reviewer counts: {why[:200]}"
 
 
 @case("20. prefer-other: a same-family PASS without the runner's record -> denied")
@@ -556,6 +579,11 @@ def _(state):
         fh.write("FAIL\td1\tcodex\nNONE\td2\tnone\nFAIL\td3\tcodex\n")
     got, why = resolve(state, "require-other")
     assert got == "DENY" and "flap" in why.lower() and "2 recorded FAIL" in why, why[:200]
+    other_family_verdict(state, verdict="NONE", policy="prefer-other")
+    same_family_verdict(state)
+    got, why = resolve(state, "prefer-other")
+    assert got == "DENY" and "flap" in why.lower(), "the fallback of prefer-other counts the same-family FAILs"
+    other_family_verdict(state)
     os.remove(os.path.join(state, "CARD-1.verdicts.log"))
     same_family_verdict(state)
     got, why = resolve(state, "same-family")
@@ -624,6 +652,8 @@ def _(state):
         fh.write(stale_pass)
     got, why = resolve(state, "require-other", STUB_SWAP_FROM=newer, STUB_SWAP_TO=final)
     assert got == "DENY", f"a stale PASS and a current FAIL must never add up to an allow: {why[:200]}"
+    assert not os.path.exists(newer), "the verdict was not replaced during the decision"
+    assert json.load(open(final))["overall_verdict"] == "FAIL", "the newer verdict is not in place"
     assert ledger_text(state) == "", "nothing may be recorded"
     # prefer-other: a record of none (nothing left out), then a record that names agy.
     same_family_verdict(state)
@@ -632,6 +662,7 @@ def _(state):
     other_family_verdict(state, verdict="NONE", policy="prefer-other", crit="0" * 64)
     got, why = resolve(state, "prefer-other", STUB_SWAP_FROM=newer, STUB_SWAP_TO=final)
     assert got == "DENY", f"an old empty list and a newer record's hashes must not add up: {why[:200]}"
+    assert not os.path.exists(newer), "the record was not replaced during the decision"
 
 
 @case("33. fields of the wrong kind are not read as absent, and the harness verdict's family is checked")
@@ -643,6 +674,15 @@ def _(state):
         same_family_verdict(state, maker_family=odd)
         got, why = resolve(state, "same-family")
         assert got == "DENY" and "maker" in why, f"maker_family={odd!r}: {got}: {why[:200]}"
+    for key, value in (("overall_verdict", "PASS\n"), ("policy", "same-family\n"), ("maker_family", "\n"),
+                       ("reviewer_family", "anthropic\n"), ("card_id", "CARD-1\n"), ("policy", " ")):
+        same_family_verdict(state, **{key: value}) if key != "overall_verdict" else same_family_verdict(state, verdict=value)
+        if key == "card_id":
+            record = json.load(open(os.path.join(state, "CARD-1.verdict.json")))
+            record["card_id"] = value
+            json.dump(record, open(os.path.join(state, "CARD-1.verdict.json"), "w"))
+        got, why = resolve(state, "same-family")
+        assert got == "DENY", f"{key}={value!r}: {got}: {why[:200]}"
     same_family_verdict(state, reviewer_family="openai")
     got, why = resolve(state, "same-family")
     assert got == "DENY" and "openai" in why and "anthropic" in why, f"{got}: {why[:200]}"
@@ -677,6 +717,15 @@ def _(state):
     assert got == "DENY" and "could not be removed" in why, f"{got}: {why[:200]}"
 
 
+@case("35. the ledger line cannot be written -> denied: no self-resolution goes unrecorded")
+def _(state):
+    other_family_verdict(state)
+    os.makedirs(os.path.join(state, f"ledger-{ledger_key(state)}.log"))
+    got, why = resolve(state, "require-other")
+    assert got == "DENY" and "ledger" in why, f"{got}: {why[:200]}"
+
+
+# Keep this block below the last case: it selects from the cases defined above it.
 # With arguments, run only the cases whose number is named: `test_ac_gate_tiered.py 11 27`.
 WANTED = {arg.rstrip(".") for arg in sys.argv[1:]}
 if WANTED:

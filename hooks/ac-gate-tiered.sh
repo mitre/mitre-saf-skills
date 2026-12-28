@@ -112,12 +112,25 @@ if [ -z "$MAKER" ] && [ "${CLAUDECODE:-}" = "1" ]; then MAKER="anthropic"; fi
 # reading. The runner publishes a verdict by replacing the file; a gate that read a file
 # in steps could take PASS from one revision and the hashes from the next.
 # field <json text> <key>: the text of that key; nothing when the key is absent; and
-# "!invalid" when the text is not a JSON object or the key holds anything but a non-empty
-# string, so a field of the wrong kind is never read as absent.
+# "!invalid" when the text is not a JSON object or the key holds anything but a plain word
+# (letters, digits, dot, underscore, hyphen), so a field of the wrong kind is never read as
+# absent, and text with a line end or a space is never read as the word it starts with.
+# Every field the gate reads is such a word: a card id, a verdict, a hash, a policy, a
+# reviewer, a family.
 field() {
   jq -r --arg k "$2" 'if type != "object" then "!invalid" elif has($k) | not then ""
-    elif (.[$k] | type) == "string" and .[$k] != "" then .[$k] else "!invalid" end' <<<"$1" 2>/dev/null \
+    elif (.[$k] | type) == "string" and .[$k] != "" and (.[$k] | test("[^A-Za-z0-9._-]") | not) then .[$k] else "!invalid" end' <<<"$1" 2>/dev/null \
     || printf '!invalid'
+}
+
+# family_of <reviewer>: the family of a reviewer of the runner's table (ac_review_run.py,
+# REVIEWERS), or nothing for a name that is not in it.
+family_of() {
+  case "$1" in
+    codex) printf 'openai' ;;
+    agy) printf 'google' ;;
+    claude) printf 'anthropic' ;;
+  esac
 }
 
 deny() {
@@ -270,6 +283,19 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
       if [ -n "$LEFT_OUT" ]; then
         deny "DENIED: the runner's record for ${BLOCKED_CARD} says a usable reviewer of another family was left out of the order (${LEFT_OUT}), so a same-family review does not count under prefer-other. Re-run ${RUNNER} with that reviewer in AC_REVIEWERS."
       fi
+      # The record must say "none" wherever it says who reviewed, and its own list of
+      # checks must name no usable reviewer: a record that contradicts itself proves nothing.
+      CONTRADICTION="$(jq -r '[
+          (if .reviewer != "none" then "reviewer" else empty end),
+          (if .reviewer_family != "none" then "reviewer_family" else empty end),
+          (if .cross_family != "none" then "cross_family" else empty end),
+          (if has("reviewers_checked") and ((.reviewers_checked | type) != "object"
+              or ([.reviewers_checked[] | select(. == "usable")] | length) > 0)
+           then "reviewers_checked" else empty end)
+        ] | join(", ")' <<<"$OTHER_JSON" 2>/dev/null)" || CONTRADICTION="not readable"
+      if [ -n "$CONTRADICTION" ]; then
+        deny "DENIED: the runner's record for ${BLOCKED_CARD} says that no reviewer ran, but it contradicts itself (${CONTRADICTION}). Re-run ${RUNNER}."
+      fi
       NONE_CRIT="$(field "$OTHER_JSON" criteria_sha256)"
       NONE_DIFF="$(field "$OTHER_JSON" diff_sha256)"
     fi
@@ -288,6 +314,9 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
       anthropic|openai|google) ;;
       *) deny "DENIED: the runner's verdict for ${BLOCKED_CARD} names the reviewer family '${FAMILY}', which is not a known family. Re-run ${RUNNER}." ;;
     esac
+    if [ "$FAMILY" != "$(family_of "$REVIEWER")" ]; then
+      deny "DENIED: the runner's verdict for ${BLOCKED_CARD} names the reviewer '${REVIEWER}' with the family '${FAMILY}'; the runner's table has no such reviewer of that family. Re-run ${RUNNER}."
+    fi
     if [ "$FAMILY" = "$MAKER" ] || [ -z "$REVIEWER" ] || [ "$REVIEWER" = "none" ]; then
       deny "DENIED: the reviewer '${REVIEWER}' in the runner's verdict for ${BLOCKED_CARD} is of the family '${FAMILY}', the maker's own (${MAKER}). Under ${POLICY} the reviewer that counts is of another family. Re-run ${RUNNER}."
     fi
@@ -373,7 +402,8 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
   # file instead of hand-joining session-keyed markers to a repo-keyed ledger.
   MARKER="$("$LEDGERER" marker "$BLOCKED_CARD" 2>/dev/null || echo unknown)"
   "$LEDGERER" record "$KEY" \
-    "gate=$ID card=$BLOCKED_CARD diff_sha=$V_DIFF crit_sha=$V_CRIT policy=$POLICY reviewer=$REVIEWER reviewer_family=$FAMILY same_family=$SAME_FAMILY skill_marker=$MARKER session=$SESSION"
+    "gate=$ID card=$BLOCKED_CARD diff_sha=$V_DIFF crit_sha=$V_CRIT policy=$POLICY reviewer=$REVIEWER reviewer_family=$FAMILY same_family=$SAME_FAMILY skill_marker=$MARKER session=$SESSION" \
+    || deny "DENIED: the audit ledger line for ${BLOCKED_CARD} could not be written, and no self-resolution goes unrecorded. Ask Aaron to resolve ${ID} and to look at ${LEDGERER}."
   exit 0
 done
 
