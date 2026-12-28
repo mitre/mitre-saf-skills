@@ -22,7 +22,7 @@ metadata:
 
 **NO LOAD-BEARING PROSE WITHOUT A PINNED CLAIM FIRST.**
 
-That is the base rule, and it is the exact analogue of TDD's "no production code without a failing test first." Everything else in this skill exists to make that rule executable.
+That is the base rule, and it is the exact analogue of the rule of test-first work: write the failing test before the production code. Everything else in this skill exists to make that rule executable.
 
 **Why the economics are stronger than code TDD:** code fails loudly at runtime, with a stack trace, usually in front of the developer. Documents fail silently at read time, in front of exactly the audience you cannot afford to fail in front of, with no stack trace. One caught fabrication discounts the entire document — the blast radius of a single unverified claim is total, and reputation does not patch. A reviewer WILL check your citations.
 

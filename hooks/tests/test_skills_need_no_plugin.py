@@ -38,7 +38,27 @@ def mentions():
     return found
 
 
+def patterns_bite():
+    """Each pattern is shown to match a line it is meant for, and to leave an ordinary line alone."""
+    samples = {
+        "the superpowers plugin": "Use the Superpowers brainstorming skill first.",
+        "the plugin's test-driven-development skill": "This skill builds on `/test-driven-development`.",
+    }
+    problems = []
+    for pattern, what in OUTSIDE:
+        if not pattern.search(samples[what]):
+            problems.append(f"the pattern for {what} does not match its sample line")
+        if pattern.search("Work test-first: a failing test, then the code."):
+            problems.append(f"the pattern for {what} matches an ordinary line")
+    return problems
+
+
 def main():
+    problems = patterns_bite()
+    for problem in problems:
+        print(f"FAIL {problem}")
+    if problems:
+        return 1
     files = [name for _folder, _dirs, names in os.walk(SKILLS) for name in names if name.endswith(".md")]
     if not files:
         print(f"FAIL no Markdown file was found under {SKILLS}: the guard read nothing")

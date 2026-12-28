@@ -17,7 +17,7 @@ license: Apache-2.0
 
 Correctness comes before speed; card closes and throughput are not goals. Do not batch closes or use `--force` to get past verification. Each gate records a real failure.
 
-**The base cycle** (red, green, refactor) is part of this skill: see "The base cycle" below. It needs no other skill. The quality gates are added to that cycle; they catch patterns found in real production audits.
+**The base cycle** (red, green, refactor) is part of this skill and needs no other skill; it is the section "The base cycle" below. The quality gates are added to that cycle; they catch patterns found in real production audits.
 
 **Card substrate:** the card reference determines where the card lives — GitHub Issue
 (`owner/repo#N`, issue URL, or `#N` inside a repo clone) or beads (bd-shaped ID). Every
