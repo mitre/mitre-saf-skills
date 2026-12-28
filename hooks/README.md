@@ -142,8 +142,8 @@ the installed copies were placed by hand and confirmed byte-identical to this
 directory on 2026-08-11.** Re-verify at any time with:
 
 ```bash
-for f in hooks/ac-*.sh; do cmp -s "$f" ~/.claude/hooks/"$(basename $f)" \
-  || echo "DRIFT: $f"; done
+for f in hooks/ac-*.sh hooks/ac_review_run.py hooks/ac-review-verdict.schema.json; do
+  cmp -s "$f" ~/.claude/hooks/"$(basename "$f")" || echo "DRIFT: $f"; done
 ```
 
 ### ac-review-prompt.sh

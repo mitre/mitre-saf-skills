@@ -174,7 +174,57 @@ git diff --no-index /dev/null <new-file>
 
 ### Step 4: Independent Review
 
-Conduct a SINGLE independent review with this prompt structure. If your environment supports subagent delegation, run this as a separate agent session for full isolation. Otherwise, conduct the review in the current session — the key requirement is independence of judgment, not a separate process.
+One reviewer decides a card, and it must be independent of the maker (the model that did
+the work). Which reviewer runs is not the maker's choice for one card: it follows from two
+settings that the owner of the machine makes once.
+
+**The two settings.** Put them in the `env` section of the Claude Code settings file
+(`~/.claude/settings.json`), so that the gate hook and every session see the same values:
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `AC_MAKER_FAMILY` | `anthropic`, `openai`, `google` | The model family of the maker. Absent inside Claude Code: `anthropic`. |
+| `AC_REVIEW_POLICY` | `prefer-other` (the default), `require-other`, `same-family` | Which reviewer counts. |
+
+**Which reviewer runs, by policy:**
+
+| Policy | Run | The gate opens on |
+|---|---|---|
+| `prefer-other` | The runner (below). When it records that no reviewer of another family is usable, also the harness's own reviewer. | A current PASS of a reviewer of another family; or, with the runner's current record that none was usable and none was left out, a current PASS of the harness's own reviewer. |
+| `require-other` | The runner. | A current PASS of a reviewer of another family, and nothing else. With none usable, the owner resolves the gate. |
+| `same-family` | The harness's own reviewer. | A current PASS of the harness's own reviewer. |
+
+**The runner: a reviewer of another model family.** From the folder that holds the card's
+work:
+
+```bash
+python3 ~/.claude/hooks/ac_review_run.py <card-id>          # run the review
+python3 ~/.claude/hooks/ac_review_run.py --list             # which reviewers are usable here
+```
+
+It generates the canonical prompt itself, runs the first usable reviewer whose family is
+not the maker's (Codex is `openai`, agy pinned to a Gemini model is `google`, the Claude
+CLI is `anthropic`), read-only, and writes `<card>.xfamily.verdict.json` and one line in
+`<card>.xfamily.verdicts.log` under `~/.claude/state/ac-review/`. Exit status: 0 PASS,
+1 FAIL, 2 nothing recorded (the message says why), 3 no reviewer of another family is
+usable (recorded as `NONE`). A card keeps the reviewer of its first round. Reviewers are
+subscription command-line tools; nothing runs through an API key.
+
+**One harness only, or a maker that is not Claude.** A person who works in Codex sets
+`AC_MAKER_FAMILY=openai`; the runner then never picks Codex and uses agy or the Claude CLI.
+A person with no second tool keeps the default `prefer-other`: the runner records that none
+is usable, and the harness's own reviewer then counts. A person who wants the review of the
+harness's own reviewer in every case sets `same-family`.
+
+**What the maker never does:** choose the reviewer for one card, change the two settings
+for one command (the gate reads its own settings and refuses a verdict made under others),
+write or relay a verdict, or trim the artifact the generator made.
+
+**After two FAILs of the reviewer that counts,** the gate sends the card to the owner
+(Tier 1, flap). Report the open findings; do not start another round to get a PASS.
+
+**The harness's own reviewer** (policy `same-family`, and the fallback of `prefer-other`).
+Conduct a SINGLE independent review with this prompt structure. If your environment supports subagent delegation, run this as a separate agent session for full isolation. Otherwise, conduct the review in the current session — the key requirement is independence of judgment, not a separate process. The spawn rules below (model, effort, agent type, lifecycle) apply to this reviewer only; the runner sets its own.
 
 ```
 You are an independent AC reviewer. Your ONLY job is to verify whether 
@@ -290,6 +340,14 @@ evidence.
   NOT evidence of termination; the user's pane is ground truth.
 
 ### Step 5: Process the Result
+
+The result that counts is the one the policy names (Step 4): the runner's verdict under
+`require-other`; the runner's verdict, or the harness reviewer's beside the runner's record
+of `NONE`, under `prefer-other`; the harness reviewer's under `same-family`. A FAIL from a
+reviewer of another family is never replaced by a PASS of the harness's own reviewer.
+`bd gate resolve` runs through the gate hook, which checks this again from the files and
+adds a ledger line with the policy, the reviewer, its family and whether the review was
+same-family. When the gate denies, read its message: it names what is missing.
 
 **If overall verdict is PASS:**
 
