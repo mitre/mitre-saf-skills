@@ -142,8 +142,10 @@ the installed copies were placed by hand and confirmed byte-identical to this
 directory on 2026-08-11.** Re-verify at any time with:
 
 ```bash
+drift=0
 for f in hooks/ac-*.sh hooks/ac_review_run.py hooks/ac-review-verdict.schema.json; do
-  cmp -s "$f" ~/.claude/hooks/"$(basename "$f")" || echo "DRIFT: $f"; done
+  cmp -s "$f" ~/.claude/hooks/"$(basename "$f")" || { echo "DRIFT: $f"; drift=1; }; done
+[ "$drift" -eq 0 ]   # the exit status: 0 when every file is equal, 1 when any differs
 ```
 
 ### ac-review-prompt.sh
