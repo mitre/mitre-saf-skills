@@ -720,6 +720,14 @@ For EACH acceptance criterion above, report:
 - Evidence: the specific diff line, test name, or output that proves it. If
   FAIL, state exactly what is missing or wrong.
 
+Judge each criterion in ordinary use: the inputs and files that the card's own
+tools, and a person who uses them as intended, produce. A way to defeat the
+change on purpose (a file written by hand to deceive it, input built to slip
+past a guard) does not make a criterion FAIL, unless the criterion itself says
+that the change must withstand it. List each such point under design-doc gaps,
+beginning with "NOTE, deliberate misuse:". These notes are for the owner and
+do not change a verdict.
+
 Then report:
 - Anti-pattern violations, citing lines. EXCEPTION: a DISCLOSED
   you-find-it-you-fix-it fix is not a violation — verify the disclosure and its

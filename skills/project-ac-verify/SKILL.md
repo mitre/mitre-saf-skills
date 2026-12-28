@@ -267,6 +267,13 @@ For EACH acceptance criterion, respond with:
   output that proves this AC is met. If FAIL, state exactly what is 
   missing or wrong.
 
+Judge each criterion in ordinary use: the inputs and files that the card's own
+tools, and a person who uses them as intended, produce. A way to defeat the
+change on purpose does not make a criterion FAIL, unless the criterion itself
+says that the change must withstand it. List each such point under design-doc
+gaps, beginning with "NOTE, deliberate misuse:". These notes are for the owner
+and do not change a verdict.
+
 Then check:
 - **Anti-pattern violations**: List any anti-pattern from the card that 
   the diff violates. Cite the specific line. EXCEPTION 

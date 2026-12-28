@@ -990,6 +990,23 @@ def _(stack):
     assert "\na.txt\n" in listed, "the restored old name is not named:" + listed
 
 
+@case("61. the reviewer judges ordinary use; deliberate misuse is a note, not a FAIL (the owner, 2026-12-28)")
+def _(stack):
+    code, prompt, err = stack.generate()
+    assert code == 0, err
+    task = prompt.split("## Your task", 1)[1].split("## Your verdict artifact", 1)[0]
+    for needed in ("Judge each criterion in ordinary use",
+                   "does not make a criterion FAIL",
+                   "unless the criterion itself says",
+                   "NOTE, deliberate misuse:",
+                   "do not change a verdict"):
+        assert needed in task, f"the task section lacks: {needed!r}"
+    # The rule stands before the list of what to report, so it governs every verdict.
+    assert task.index("Judge each criterion in ordinary use") < task.index("Then report:"), task[:900]
+    # It does not soften the rest: ambiguity still fails.
+    assert "Default to FAIL when evidence is ambiguous" in prompt
+
+
 fails = 0
 for name, fn in CASES:
     with tempfile.TemporaryDirectory() as tmp:
