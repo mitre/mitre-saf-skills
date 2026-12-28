@@ -57,8 +57,17 @@ blocking {card}
 BD_STUB = """#!/usr/bin/env bash
 # Stub board. `bd show GATE-1` describes one AC-verify gate; `bd label list CARD-1`
 # returns whatever labels the case asked for; everything else is quiet.
+# BD_STUB_NO_BOARD: as in a folder with no board, every lookup fails and prints nothing.
+if [ -n "${BD_STUB_NO_BOARD:-}" ]; then
+  echo "Error: no beads database found" >&2
+  exit 1
+fi
 if [ "$1" = "show" ] && [ "$2" = "GATE-1" ]; then
   cat "$BD_STUB_GATE"
+elif [ "$1" = "show" ] && [ "$2" = "GATE-2" ]; then
+  printf '%s\n' "○ GATE-2 · Gate: human   [P2 · OPEN]" "Type: gate" "Reason: wait for the release window" "blocking CARD-9"
+elif [ "$1" = "show" ] && [ "$2" = "CARD-1" ]; then
+  printf '%s\n' "○ CARD-1 · An ordinary card   [P2 · OPEN]" "Type: task"
 elif [ "$1" = "label" ] && [ "$2" = "list" ]; then
   printf '%s\\n' "$BD_STUB_LABELS"
 fi
@@ -723,6 +732,39 @@ def _(state):
     os.makedirs(os.path.join(state, f"ledger-{ledger_key(state)}.log"))
     got, why = resolve(state, "require-other")
     assert got == "DENY" and "ledger" in why, f"{got}: {why[:200]}"
+
+
+@case("36. the gate cannot be looked up from this folder -> denied, never passed unchecked (2026-12-28)")
+def _(state):
+    other_family_verdict(state)
+    got, why = resolve(state, "require-other", BD_STUB_NO_BOARD="1")
+    assert got == "DENY", f"got {got}: {why[:200]}"
+    assert "could not be looked up" in why and os.path.basename(state) in why, why[:300]
+    assert "GATE-1" in why, why[:300]
+    assert ledger_text(state) == "", "a denial records nothing"
+    got, why = run(bash("bd close GATE-1"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+    assert got == "DENY" and "could not be looked up" in why, f"close: {got}: {why[:200]}"
+    # The same from a command that changes folder first: the hook does not read the command's folder.
+    got, why = run(bash("cd /somewhere/else && bd gate resolve GATE-1 --reason ok"), state,
+                   extra_env={"BD_STUB_NO_BOARD": "1"})
+    assert got == "DENY" and "could not be looked up" in why, f"cd first: {got}: {why[:200]}"
+
+
+@case("37. the board answers: a gate that is not an AC gate resolves, and an ordinary card closes, as before")
+def _(state):
+    got, why = run(bash("bd gate resolve GATE-2 --reason done"), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+    got, why = run(bash("bd close CARD-1 --reason done"), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+    # One id is known and one is not (a word of the command that is no id): still as before.
+    got, why = run(bash("bd close CARD-1 UNKNOWN-7"), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+
+
+@case("38. a close command with no id at all is not this hook's business")
+def _(state):
+    got, why = run(bash("bd close --help"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
 
 
 # Keep this block below the last case: it selects from the cases defined above it.

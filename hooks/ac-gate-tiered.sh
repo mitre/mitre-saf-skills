@@ -171,9 +171,15 @@ else
   exit 0
 fi
 
+# FOUND: the board answered for at least one id of the command. When it answers for none,
+# the gate cannot tell whether a review gate is being resolved or closed, so it denies below.
+# (2026-12-28: a resolve from a folder with no board passed unchecked, with no ledger line,
+# because "nothing found" was read as "not a review gate".)
+FOUND=0
 for ID in $CANDIDATES; do
   DETAIL="$(bd show "$ID" 2>/dev/null)"
   [ -z "$DETAIL" ] && continue
+  FOUND=1
 
   printf '%s' "$DETAIL" | grep -Eq 'Type:[[:space:]]*gate' || continue
   printf '%s' "$DETAIL" | grep -Eqi 'AC verification required|project-ac-verify' || continue
@@ -406,5 +412,11 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
     || deny "DENIED: the audit ledger line for ${BLOCKED_CARD} could not be written, and no self-resolution goes unrecorded. Ask Aaron to resolve ${ID} and to look at ${LEDGERER}."
   exit 0
 done
+
+# The lookups run in the session's folder. This hook does not read a change of folder from the
+# command's text, so a command that works elsewhere must be run with the session in that folder.
+if [ -n "$CANDIDATES" ] && [ "$FOUND" -eq 0 ]; then
+  deny "DENIED: the ids in this 'bd ${MODE}' command ($(printf '%s' "$CANDIDATES" | tr '\n' ' ' | sed 's/ $//')) could not be looked up on a board from the session's folder ($(pwd)), so the gate cannot check it. Make the folder of the board the session's working folder (a 'cd' on its own, before the command) and run it again."
+fi
 
 exit 0
