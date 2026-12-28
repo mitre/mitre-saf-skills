@@ -56,7 +56,7 @@ report() {
   git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
   local dirty ahead
   dirty="$(git -C "$SOURCE_DIR" status --porcelain 2>/dev/null | grep -c . || true)"
-  ahead="$(git -C "$SOURCE_DIR" rev-list --count @{u}..HEAD 2>/dev/null || echo 0)"
+  ahead="$(git -C "$SOURCE_DIR" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
 
   [ "${dirty:-0}" -eq 0 ] && [ "${ahead:-0}" -eq 0 ] && return 0
 

@@ -54,6 +54,24 @@
 #   design's intent and false of the code. It is now read at decision time and
 #   written into the ledger line.)
 #
+# THE REVIEW POLICY (2026-12-27, the owner's ruling; design:
+# docs/cross-family-ac-review-design.md, "Revision of 2026-12-27"). One reviewer decides a
+# card, and the policy names which one counts:
+#   same-family    the harness's own reviewer (<card>.verdict.json): the gate as it worked
+#                  before this change.
+#   require-other  a reviewer of another model family than the maker, run by
+#                  ac_review_run.py (<card>.xfamily.verdict.json). Nothing else opens the gate.
+#   prefer-other   (the default) a reviewer of another family; or the harness's own reviewer
+#                  when the runner's current record for the card says that no reviewer of
+#                  another family was usable and that none was left out of the order.
+# The policy and the maker's family are the gate's OWN settings: AC_REVIEW_POLICY and
+# AC_MAKER_FAMILY in the environment of this hook's process, which the owner sets in the
+# "env" section of the Claude settings file. A value typed on the command that this hook
+# inspects never reaches this process, so the maker cannot choose the policy for one card.
+# The runner's settings do come from the maker's command, so the gate refuses a verdict
+# whose recorded policy or maker's family differs from its own.
+# The flap count is of the reviewer that counts. Tier 1 is unchanged.
+#
 # Board hygiene is preserved: the guard engages only on gates whose stored
 # description carries the AC-verify reason written at card start by project-tdd
 # Gate 0. Orphaned gates, probe gates and formula gates resolve normally.
@@ -84,6 +102,23 @@ SESSION="$(printf '%s' "$INPUT" | jq -r '.session_id // "nosession"' 2>/dev/null
 # argument. Without this, `bd remember "... denies bd gate resolve ..."`
 # self-blocks (observed 2026-08-09). A genuine command sits outside quotes.
 COMMAND="$(printf '%s' "$RAW_COMMAND" | perl -pe "s/'[^']*'//g; s/\"[^\"]*\"//g")"
+
+POLICY="${AC_REVIEW_POLICY:-prefer-other}"
+MAKER="${AC_MAKER_FAMILY:-}"
+# As in ac_review_run.py: with no setting, a session inside Claude Code has an anthropic maker.
+if [ -z "$MAKER" ] && [ "${CLAUDECODE:-}" = "1" ]; then MAKER="anthropic"; fi
+
+# Each verdict file is read ONCE, into a variable, and every field comes from that one
+# reading. The runner publishes a verdict by replacing the file; a gate that read a file
+# in steps could take PASS from one revision and the hashes from the next.
+# field <json text> <key>: the text of that key; nothing when the key is absent; and
+# "!invalid" when the text is not a JSON object or the key holds anything but a non-empty
+# string, so a field of the wrong kind is never read as absent.
+field() {
+  jq -r --arg k "$2" 'if type != "object" then "!invalid" elif has($k) | not then ""
+    elif (.[$k] | type) == "string" and .[$k] != "" then .[$k] else "!invalid" end' <<<"$1" 2>/dev/null \
+    || printf '!invalid'
+}
 
 deny() {
   jq -nc --arg reason "$1" '{
@@ -141,8 +176,36 @@ for ID in $CANDIDATES; do
   fi
 
   SAFE="$(printf '%s' "$BLOCKED_CARD" | tr -c 'A-Za-z0-9._-' '_')"
-  VERDICT_FILE="$STATE_DIR/$SAFE.verdict.json"
-  VERDICT_LOG="$STATE_DIR/$SAFE.verdicts.log"
+  SAME_FILE="$STATE_DIR/$SAFE.verdict.json"           # the harness's own reviewer
+  SAME_LOG="$STATE_DIR/$SAFE.verdicts.log"
+  OTHER_FILE="$STATE_DIR/$SAFE.xfamily.verdict.json"  # the runner: another family, or "none"
+  OTHER_LOG="$STATE_DIR/$SAFE.xfamily.verdicts.log"
+  RUNNER="ac_review_run.py ${BLOCKED_CARD}"
+
+  # ---- the gate's own settings, and the reviewer that counts ----------------
+  case "$POLICY" in
+    prefer-other|require-other|same-family) ;;
+    *) deny "DENIED: the gate's setting AC_REVIEW_POLICY is '${POLICY}'. It must be prefer-other, require-other or same-family. The owner sets it in the settings file; Aaron can resolve ${ID} himself." ;;
+  esac
+  case "$MAKER" in
+    anthropic|openai|google) ;;
+    *) deny "DENIED: the gate cannot tell the maker's model family: its setting AC_MAKER_FAMILY is '${MAKER}'. It must be anthropic, openai or google. The owner sets it in the settings file; Aaron can resolve ${ID} himself." ;;
+  esac
+  SAME_JSON=""; OTHER_JSON=""
+  [ -f "$SAME_FILE" ] && SAME_JSON="$(cat "$SAME_FILE" 2>/dev/null)"
+  [ -f "$OTHER_FILE" ] && OTHER_JSON="$(cat "$OTHER_FILE" 2>/dev/null)"
+  OTHER_VERDICT=""
+  [ -n "$OTHER_JSON" ] && OTHER_VERDICT="$(field "$OTHER_JSON" overall_verdict)"
+  case "$POLICY" in
+    same-family) COUNTS="same" ;;
+    require-other) COUNTS="other" ;;
+    prefer-other)
+      # A review by another family counts whenever one ran. The harness's own reviewer
+      # counts only beside the runner's record that none was usable (checked below).
+      if [ -n "$OTHER_JSON" ] && [ "$OTHER_VERDICT" != "NONE" ]; then COUNTS="other"; else COUNTS="same"; fi ;;
+  esac
+  if [ "$COUNTS" = "other" ]; then VERDICT_JSON="$OTHER_JSON"; VERDICT_LOG="$OTHER_LOG"
+  else VERDICT_JSON="$SAME_JSON"; VERDICT_LOG="$SAME_LOG"; fi
   KEY="$([ -x "$LEDGERER" ] && "$LEDGERER" key 2>/dev/null || echo "unknown@unknown")"
 
   # ---- TIER 1: Aaron's key required ----------------------------------------
@@ -179,29 +242,102 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
   fi
 
   # ---- TIER 2: evidence verification ---------------------------------------
-  if [ ! -f "$VERDICT_FILE" ]; then
-    deny "DENIED (no evidence): no reviewer verdict exists for ${BLOCKED_CARD}. Run /project-ac-verify ${BLOCKED_CARD} — the canonical reviewer writes the verdict artifact this gate checks."
+  # The runner's file is read under every policy but same-family: as the verdict that
+  # counts, or (prefer-other) as the record that no reviewer of another family was usable.
+  NONE_CRIT=""; NONE_DIFF=""
+  if [ "$COUNTS" = "other" ] || [ "$POLICY" = "prefer-other" ]; then
+    if [ -z "$OTHER_JSON" ]; then
+      if [ "$COUNTS" = "other" ]; then
+        deny "DENIED (no evidence): no verdict of a reviewer of another model family exists for ${BLOCKED_CARD}, and the policy is ${POLICY}. Run ${RUNNER} from the folder of the work."
+      fi
+      deny "DENIED: the policy is prefer-other. A same-family review counts only beside the runner's record that no reviewer of another model family was usable, and ${BLOCKED_CARD} has no such record. Run ${RUNNER} from the folder of the work."
+    fi
+    O_CARD="$(field "$OTHER_JSON" card_id)"
+    if [ "$O_CARD" != "$BLOCKED_CARD" ]; then
+      deny "DENIED: the runner's verdict artifact names '${O_CARD}', not ${BLOCKED_CARD}. Re-run ${RUNNER}."
+    fi
+    O_POLICY="$(field "$OTHER_JSON" policy)"
+    O_MAKER="$(field "$OTHER_JSON" maker_family)"
+    if [ "$O_POLICY" != "$POLICY" ] || [ "$O_MAKER" != "$MAKER" ]; then
+      deny "DENIED: the runner's record for ${BLOCKED_CARD} was made under policy '${O_POLICY}' for a maker of family '${O_MAKER}'; the gate's own settings are policy '${POLICY}' and maker family '${MAKER}'. Re-run ${RUNNER} with the owner's settings."
+    fi
+    if [ "$OTHER_VERDICT" = "NONE" ]; then
+      if [ "$POLICY" = "require-other" ]; then
+        deny "DENIED: the runner recorded that no reviewer of another family was usable for ${BLOCKED_CARD}, and the policy is require-other, so nothing else opens this gate. Make a reviewer usable and re-run ${RUNNER}, or Aaron resolves ${ID} himself."
+      fi
+      # Exactly an empty list. A list that prints as nothing ([null], [""]) is not empty.
+      LEFT_OUT="$(jq -r 'if (.usable_left_out | type) == "array" and (.usable_left_out | length) == 0 then "" else "recorded as " + (.usable_left_out | tojson) end' <<<"$OTHER_JSON" 2>/dev/null)" || LEFT_OUT="not readable"
+      if [ -n "$LEFT_OUT" ]; then
+        deny "DENIED: the runner's record for ${BLOCKED_CARD} says a usable reviewer of another family was left out of the order (${LEFT_OUT}), so a same-family review does not count under prefer-other. Re-run ${RUNNER} with that reviewer in AC_REVIEWERS."
+      fi
+      NONE_CRIT="$(field "$OTHER_JSON" criteria_sha256)"
+      NONE_DIFF="$(field "$OTHER_JSON" diff_sha256)"
+    fi
   fi
 
-  V_CARD="$(jq -r '.card_id // ""' "$VERDICT_FILE" 2>/dev/null)"
-  V_VERDICT="$(jq -r '.overall_verdict // ""' "$VERDICT_FILE" 2>/dev/null)"
-  V_CRIT="$(jq -r '.criteria_sha256 // ""' "$VERDICT_FILE" 2>/dev/null)"
-  V_DIFF="$(jq -r '.diff_sha256 // ""' "$VERDICT_FILE" 2>/dev/null)"
+  if [ "$COUNTS" = "other" ]; then
+    REVIEWER="$(field "$VERDICT_JSON" reviewer)"
+    FAMILY="$(field "$VERDICT_JSON" reviewer_family)"
+    SAME_FAMILY="no"
+    WHO="the reviewer of another family (${REVIEWER})"
+    AGAIN="re-run ${RUNNER}"
+    case "$REVIEWER" in
+      *[!A-Za-z0-9._-]*) deny "DENIED: the runner's verdict for ${BLOCKED_CARD} names a reviewer that is not a plain name. Re-run ${RUNNER}." ;;
+    esac
+    case "$FAMILY" in
+      anthropic|openai|google) ;;
+      *) deny "DENIED: the runner's verdict for ${BLOCKED_CARD} names the reviewer family '${FAMILY}', which is not a known family. Re-run ${RUNNER}." ;;
+    esac
+    if [ "$FAMILY" = "$MAKER" ] || [ -z "$REVIEWER" ] || [ "$REVIEWER" = "none" ]; then
+      deny "DENIED: the reviewer '${REVIEWER}' in the runner's verdict for ${BLOCKED_CARD} is of the family '${FAMILY}', the maker's own (${MAKER}). Under ${POLICY} the reviewer that counts is of another family. Re-run ${RUNNER}."
+    fi
+  else
+    REVIEWER="harness"
+    FAMILY="$MAKER"
+    SAME_FAMILY="yes"
+    WHO="the same-family reviewer"
+    AGAIN="re-run /project-ac-verify ${BLOCKED_CARD}"
+    if [ -z "$VERDICT_JSON" ]; then
+      deny "DENIED (no evidence): no verdict of the same-family reviewer exists for ${BLOCKED_CARD} (policy ${POLICY}). Run /project-ac-verify ${BLOCKED_CARD} — the canonical reviewer writes the verdict artifact this gate checks."
+    fi
+    # The harness's reviewer writes no settings into its verdict (2026-12-27). One that does
+    # (the runner, for a harness with no reviewer of its own) is held to the gate's settings.
+    H_POLICY="$(field "$VERDICT_JSON" policy)"
+    H_MAKER="$(field "$VERDICT_JSON" maker_family)"
+    H_FAMILY="$(field "$VERDICT_JSON" reviewer_family)"
+    if [ -n "$H_FAMILY" ] && [ "$H_FAMILY" != "$MAKER" ]; then
+      deny "DENIED: the same-family verdict for ${BLOCKED_CARD} names a reviewer of the family '${H_FAMILY}', but the maker's family is '${MAKER}'. A review by another family is recorded by ${RUNNER}, in its own file."
+    fi
+    if { [ -n "$H_POLICY" ] && [ "$H_POLICY" != "$POLICY" ]; } || { [ -n "$H_MAKER" ] && [ "$H_MAKER" != "$MAKER" ]; }; then
+      deny "DENIED: the same-family verdict for ${BLOCKED_CARD} was made under policy '${H_POLICY}' for a maker of family '${H_MAKER}'; the gate's own settings are policy '${POLICY}' and maker family '${MAKER}'. Under the owner's settings, ${AGAIN}."
+    fi
+  fi
+
+  V_CARD="$(field "$VERDICT_JSON" card_id)"
+  V_VERDICT="$(field "$VERDICT_JSON" overall_verdict)"
+  V_CRIT="$(field "$VERDICT_JSON" criteria_sha256)"
+  V_DIFF="$(field "$VERDICT_JSON" diff_sha256)"
 
   if [ "$V_CARD" != "$BLOCKED_CARD" ]; then
-    deny "DENIED: the verdict artifact names '${V_CARD}', not ${BLOCKED_CARD}. Re-run /project-ac-verify ${BLOCKED_CARD}."
+    deny "DENIED: the verdict artifact of ${WHO} names '${V_CARD}', not ${BLOCKED_CARD}. To get a current one, ${AGAIN}."
   fi
   if [ "$V_VERDICT" != "PASS" ]; then
-    deny "DENIED: the recorded verdict for ${BLOCKED_CARD} is '${V_VERDICT}', not PASS. Fix the findings and re-run /project-ac-verify ${BLOCKED_CARD}."
+    deny "DENIED: the verdict of ${WHO} for ${BLOCKED_CARD} is '${V_VERDICT}', not PASS (policy ${POLICY}). Fix the findings and ${AGAIN}."
   fi
   if [ -z "$V_CRIT" ] || [ -z "$V_DIFF" ]; then
-    deny "DENIED: the verdict artifact for ${BLOCKED_CARD} carries no artifact hashes, so freshness cannot be verified. Re-run /project-ac-verify ${BLOCKED_CARD} with the current generator."
+    deny "DENIED: the verdict artifact of ${WHO} for ${BLOCKED_CARD} carries no artifact hashes, so freshness cannot be verified. With the current generator, ${AGAIN}."
   fi
 
   # Freshness: re-derive the hashes from the CURRENT tree via the canonical
   # generator. Any code or card change since the review changes a hash and the
   # PASS no longer applies. This is the check that makes self-resolution safe
   # to allow at all.
+  # The two artifacts of an earlier state are removed first: if the generator then writes
+  # nothing here (it failed quietly, or it writes in another folder than this gate reads),
+  # the old pair cannot be hashed as the current state.
+  if ! rm -f "$STATE_DIR/$SAFE.criteria.md" "$STATE_DIR/$SAFE.diff" 2>/dev/null; then
+    deny "DENIED: the review artifacts of an earlier state of ${BLOCKED_CARD} could not be removed from ${STATE_DIR}, so they cannot be told from current ones. Ask Aaron if this persists."
+  fi
   if ! "$GEN" "$BLOCKED_CARD" >/dev/null 2>"$STATE_DIR/.gen_err_$SAFE"; then
     GERR="$(head -3 "$STATE_DIR/.gen_err_$SAFE" 2>/dev/null | tr '\n' ' ')"
     rm -f "$STATE_DIR/.gen_err_$SAFE"
@@ -212,8 +348,18 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
   NOW_CRIT="$(shasum -a 256 < "$STATE_DIR/$SAFE.criteria.md" 2>/dev/null | cut -d' ' -f1)"
   NOW_DIFF="$(shasum -a 256 < "$STATE_DIR/$SAFE.diff" 2>/dev/null | cut -d' ' -f1)"
 
+  if [ ! -f "$STATE_DIR/$SAFE.criteria.md" ] || [ ! -f "$STATE_DIR/$SAFE.diff" ] || [ -z "$NOW_CRIT" ] || [ -z "$NOW_DIFF" ]; then
+    deny "DENIED: the generator ran, but the review artifacts of ${BLOCKED_CARD} were not written in ${STATE_DIR}, so freshness cannot be checked. Ask Aaron if this persists."
+  fi
   if [ "$NOW_CRIT" != "$V_CRIT" ] || [ "$NOW_DIFF" != "$V_DIFF" ]; then
-    deny "DENIED (stale): the tree or the card changed since the reviewer's PASS for ${BLOCKED_CARD} (criteria $([ "$NOW_CRIT" = "$V_CRIT" ] && echo ok || echo CHANGED), diff $([ "$NOW_DIFF" = "$V_DIFF" ] && echo ok || echo CHANGED)). Re-run /project-ac-verify ${BLOCKED_CARD} against the current state."
+    deny "DENIED (stale): the tree or the card changed since the PASS of ${WHO} for ${BLOCKED_CARD} (criteria $([ "$NOW_CRIT" = "$V_CRIT" ] && echo ok || echo CHANGED), diff $([ "$NOW_DIFF" = "$V_DIFF" ] && echo ok || echo CHANGED)). Against the current state, ${AGAIN}."
+  fi
+  # prefer-other, same-family fallback: the record of "none usable" must be of this state too,
+  # or one made while a reviewer was logged out would let same-family reviews through for good.
+  if [ "$POLICY" = "prefer-other" ] && [ "$COUNTS" = "same" ]; then
+    if [ "$NOW_CRIT" != "$NONE_CRIT" ] || [ "$NOW_DIFF" != "$NONE_DIFF" ]; then
+      deny "DENIED (stale): the runner's record that no reviewer of another family was usable was made for an older state of ${BLOCKED_CARD}. Re-run ${RUNNER}; when one is usable now, it reviews."
+    fi
   fi
 
   # ---- TIER 2 satisfied: allow, and take one credit until Aaron audits -----
@@ -227,7 +373,7 @@ Then this resolves normally. To sign this one yourself instead: bd gate resolve 
   # file instead of hand-joining session-keyed markers to a repo-keyed ledger.
   MARKER="$("$LEDGERER" marker "$BLOCKED_CARD" 2>/dev/null || echo unknown)"
   "$LEDGERER" record "$KEY" \
-    "gate=$ID card=$BLOCKED_CARD diff_sha=$V_DIFF crit_sha=$V_CRIT skill_marker=$MARKER session=$SESSION"
+    "gate=$ID card=$BLOCKED_CARD diff_sha=$V_DIFF crit_sha=$V_CRIT policy=$POLICY reviewer=$REVIEWER reviewer_family=$FAMILY same_family=$SAME_FAMILY skill_marker=$MARKER session=$SESSION"
   exit 0
 done
 

@@ -239,12 +239,37 @@ CLIs only; the reviewer is never run through PAL `clink`.
 ### ac-gate-tiered.sh
 
 The gate itself, on `bd gate resolve`. **Tier 2** allows self-resolution only when
-a verdict artifact exists, names this card, says PASS, and its embedded hashes
-match hashes the hook **re-derives from the current tree** — so any edit after the
-review makes the PASS stale. **Tier 1** reserves the human's key for: the
-`human-gate` label, a card that flapped (≥2 recorded FAIL verdicts), spent credit,
-and anything it cannot positively verify. `bd close --force` is always denied, and
-closing a gate directly is denied because resolution is where the checks live.
+the verdict of the reviewer that counts exists, names this card, says PASS, and its
+embedded hashes match hashes the hook **re-derives from the current tree** — so any edit
+after the review makes the PASS stale. **Tier 1** reserves the human's key for: the
+`human-gate` label, a card that flapped (≥2 recorded FAIL verdicts of the reviewer that
+counts), spent credit, and anything it cannot positively verify. `bd close --force` is
+always denied, and closing a gate directly is denied because resolution is where the
+checks live.
+
+**Which reviewer counts** is the review policy (design: `docs/cross-family-ac-review-design.md`,
+"Revision of 2026-12-27"):
+
+| `AC_REVIEW_POLICY` | The gate opens on |
+|---|---|
+| `prefer-other` (the default) | a current PASS in `<card>.xfamily.verdict.json` from a reviewer of another model family than the maker; or, when that file is the runner's current record that no reviewer of another family was usable and none was left out of `AC_REVIEWERS`, a current PASS of the harness's own reviewer in `<card>.verdict.json` |
+| `require-other` | a current PASS from a reviewer of another family, and nothing else; with no such reviewer usable the owner resolves the gate |
+| `same-family` | a current PASS of the harness's own reviewer, as the gate worked before 2026-12-27 |
+
+A FAIL from another family is never replaced by a same-family PASS. The gate denies a
+runner's record whose `policy` or `maker_family` differs from its own settings, and names
+both values.
+
+**Where the gate's settings come from.** `AC_REVIEW_POLICY` and `AC_MAKER_FAMILY`
+(`anthropic`, `openai`, `google`; absent inside Claude Code: `anthropic`) are read from the
+environment of the hook's own process. Set them in the `env` section of the Claude settings
+file: a hook process sees those values (probed 2026-12-27 on Claude Code 2.1.358), and a
+value typed on the command that the hook inspects does not reach it, so the maker cannot
+choose the policy for one card. Give the runner the same two values.
+
+Each allowed resolve adds a ledger line with `policy=`, `reviewer=`, `reviewer_family=` and
+`same_family=`. The mutation check of the policy branches is
+`python3 hooks/tests/mutate_ac_gate_tiered.py`.
 
 ### ac-audit-ledger.sh
 

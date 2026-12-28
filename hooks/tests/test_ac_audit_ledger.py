@@ -206,6 +206,24 @@ def _(state):
     assert n == 1, f"garbage must not silently drain the budget, got {n}"
 
 
+@case("11. the fields of the review policy are kept whole, and `list` shows them to the audit")
+def _(state):
+    fields = ("gate=g1 card=c1 diff_sha=d crit_sha=c policy=prefer-other reviewer=harness "
+              "reviewer_family=anthropic same_family=yes skill_marker=no session=s1")
+    sh("record", "repo@main", fields, state=state)
+    sh("record", "repo@main", fields.replace("same_family=yes", "same_family=no")
+       .replace("reviewer=harness reviewer_family=anthropic", "reviewer=codex reviewer_family=openai"),
+       state=state)
+    rc, out, err = sh("list", "repo@main", state=state)
+    assert rc == 0, err
+    lines = out.splitlines()
+    assert len(lines) == 2 and count(state, "repo@main") == 2, out
+    assert lines[0].split(" ", 1)[1] == fields, lines[0]
+    assert "reviewer=codex reviewer_family=openai same_family=no" in lines[1], lines[1]
+    sh("ack", "repo@main", state=state)
+    assert count(state, "repo@main") == 0, "an audit clears same-family and other-family entries alike"
+
+
 fails = 0
 for name, fn in CASES:
     with tempfile.TemporaryDirectory() as tmp:

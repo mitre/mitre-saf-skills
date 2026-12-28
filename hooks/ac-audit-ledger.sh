@@ -42,7 +42,12 @@
 #
 # STATE. $AC_REVIEW_STATE_DIR (tests override it) else ~/.claude/state/ac-review
 #   ledger-<key>.log      append-only, one line per self-resolution,
-#                         leading field an ISO-8601 UTC timestamp
+#                         leading field an ISO-8601 UTC timestamp. The gate writes the
+#                         rest as name=value fields: gate, card, diff_sha, crit_sha,
+#                         policy (the review policy in force), reviewer and
+#                         reviewer_family (who reviewed: "harness" is the harness's own
+#                         reviewer), same_family (yes or no), skill_marker, session.
+#                         `list` prints each line whole, so the audit sees them.
 #   watermark-<key>.txt   ISO-8601 UTC instant of the last audit
 # Outstanding = ledger lines whose timestamp sorts strictly after the watermark.
 # Fixed-width UTC timestamps make that a plain string comparison — no date math,

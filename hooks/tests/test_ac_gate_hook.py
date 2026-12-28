@@ -23,9 +23,12 @@ Its cases now live in files that target hooks which exist:
   test_claude_config_sync.py   the chezmoi capture hook — asserts it never commits, never
                                pushes, and can never block a session
 
-KNOWN GAP, stated rather than implied: no suite covers the stale-hash path or the clean
-ALLOW-and-record path, both of which need the canonical generator and a real git tree.
-Those are carded, not forgotten.
+The stale-hash path and the clean ALLOW-and-record path of the tiered gate are covered since
+2026-12-27 (test_ac_gate_tiered.py, from case 11 on, with a stub generator), and each branch
+of the review policy has a mutation (mutate_ac_gate_tiered.py, run on its own).
+
+test_ac_review_agent_hook.py generates a real prompt, so it needs a real card: set
+AC_REVIEW_TEST_CARD (and AC_REVIEW_TEST_REPO when not run from the card's repository).
 """
 import os
 import subprocess
