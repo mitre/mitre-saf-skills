@@ -17,7 +17,7 @@ license: Apache-2.0
 
 Correctness comes before speed; card closes and throughput are not goals. Do not batch closes or use `--force` to get past verification. Each gate records a real failure.
 
-**Prerequisite:** This skill builds on `/test-driven-development`. Follow the base TDD cycle (Red-Green-Refactor) exactly. This skill adds quality gates that catch patterns found in real production audits.
+**The base cycle** (red, green, refactor) is part of this skill: see "The base cycle" below. It needs no other skill. The quality gates are added to that cycle; they catch patterns found in real production audits.
 
 **Card substrate:** the card reference determines where the card lives — GitHub Issue
 (`owner/repo#N`, issue URL, or `#N` inside a repo clone) or beads (bd-shaped ID). Every
@@ -111,12 +111,42 @@ The user answers `go` or names a different target. After `go`, run the card end 
 
 **Check:** Did you present the execution summary AND create the verification gate before writing any code? If not, STOP and do it now.
 
-## The Base Rules (unchanged)
+## The base cycle: red, green, refactor
 
 ```
-NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST
+WRITE THE FAILING TEST BEFORE THE PRODUCTION CODE
 ESTIMATES ARE FOR PLANNING, NOT SPEED TARGETS
 ```
+
+Work one behaviour at a time, in three steps. Each step ends with a run of the tests.
+
+1. **Red.** Write one test for one behaviour that the card needs and the code does not have
+   yet. Run it. It must fail, and for the reason you expect: the behaviour is missing. A
+   failure from a typing mistake, a missing import or a broken setup is not that reason; fix
+   the test until it fails for the right one.
+2. **Green.** Write the least production code that makes this test pass: no behaviour that
+   the test does not ask for, no option for later. Run the test and the suite around it.
+   Everything passes before the next step.
+3. **Refactor.** With the tests passing, improve the structure: remove duplication, give
+   better names, split what grew too large. Add no behaviour here, and run the tests after
+   each change. A test that turns red in this step means the change altered behaviour:
+   undo it.
+
+Then take the next behaviour and start again at red.
+
+- **Code written before its test.** Do not keep it and add a test afterwards: a test written
+  to fit existing code passes at once and shows nothing. Put the code aside, write the test,
+  see it fail, and then bring the code back, piece by piece, as the tests ask for it.
+- **A test that was never seen to fail proves nothing yet.** When a new test passes on its
+  first run, make it fail on purpose (break the code or the expected value), see that it
+  does, and put it right. Gate 4 does the same with mutations for a guarantee that matters.
+- **A bug fix starts with a test that reproduces the bug.** It fails while the bug is there
+  and passes when it is fixed, and it stays in the suite.
+- **A test that is hard to write is a statement about the design.** Much setup, many stand-ins
+  or no way to reach the behaviour means the unit does too much or is tied to too much.
+  Change the design so that the test becomes simple; do not drop the test.
+- **Test the behaviour, through the interface that callers use,** with real code where that
+  is practical. One test has one reason to fail.
 
 - **RED is an artifact, not a vibe.** Capture the failing run's test name and
   failure reason before writing the fix — an Import/Syntax error is not a RED.
@@ -545,4 +575,3 @@ Full rules for all three — selection order, time tracking, the checklist itsel
 
 - `/project-card` — Card template for beads issues. **Invoke before `bd create`.**
 - `/project-ac-verify` — Independent AC verification. **Invoke before `bd close` (Gate 22).**
-- `/test-driven-development` — Base TDD cycle (Red-Green-Refactor).

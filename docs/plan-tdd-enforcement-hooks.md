@@ -10,7 +10,7 @@
 
 ## 1. Problem
 
-The project-tdd skill says "NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST" but has no mechanical enforcement. An agent followed all other gates (Gate 0 epic context, Gate 22 AC verification) while skipping the BASE RULE on 6 consecutive cards. The text-only rule was treated as advisory, not mandatory.
+The project-tdd skill says "WRITE THE FAILING TEST BEFORE THE PRODUCTION CODE" but has no mechanical enforcement. An agent followed all other gates (Gate 0 epic context, Gate 22 AC verification) while skipping the BASE RULE on 6 consecutive cards. The text-only rule was treated as advisory, not mandatory.
 
 **Root cause:** Skills are passive text loaded into context. An agent can read the rule and choose not to follow it. There is no enforcement layer between "the skill says X" and "the agent does X."
 
@@ -121,4 +121,4 @@ SRC_PATTERNS="src/ lib/ app/ packages/"
 - Codex hook equivalent (when platform supports hooks)
 - Auto-registration of hooks on skill first-use (Claude Code feature request)
 - Verification that the test is actually RED (not just that a test file was edited)
-- Integration with the superpowers test-driven-development skill (base skill)
+- (Done 2026-12-28, another way: the base cycle is written into project-tdd itself, so no plugin's skill is the base)
