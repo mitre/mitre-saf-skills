@@ -249,10 +249,12 @@ counts), spent credit, and anything it cannot positively verify. `bd close --for
 always denied, and closing a gate directly is denied because resolution is where the
 checks live.
 
-The gate looks each id of the command up on the board from the session's folder. When the
-board answers for none of them (a folder with no board, or a command that changes folder
-inside itself), it denies and says to run the command with the session in the board's
-folder: "nothing found" is never read as "not a review gate" (2026-12-28).
+The gate must be able to look up every id that the command resolves or closes on the board of
+the session's folder, and when it cannot (a folder with no board, a command that changes folder
+inside itself, an id given through a variable, a command it cannot read with certainty) it
+denies and says how to run the command, so that "nothing found" is never read as "not a review
+gate" (2026-12-28). It reads only the arguments of the `bd gate resolve` and `bd close` commands
+themselves: the words of a pipe, options, option values and redirections are not ids.
 
 **Which reviewer counts** is the review policy (design: `docs/cross-family-ac-review-design.md`,
 "Revision of 2026-12-27"):

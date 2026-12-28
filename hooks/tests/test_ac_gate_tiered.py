@@ -62,6 +62,11 @@ if [ -n "${BD_STUB_NO_BOARD:-}" ]; then
   echo "Error: no beads database found" >&2
   exit 1
 fi
+# BD_STUB_BOARD_DIR: the board is in that folder; a lookup from any other folder fails.
+if [ -n "${BD_STUB_BOARD_DIR:-}" ] && [ "$(pwd -P)" != "$(cd "$BD_STUB_BOARD_DIR" && pwd -P)" ]; then
+  echo "Error: no beads database found" >&2
+  exit 1
+fi
 if [ "$1" = "show" ] && [ "$2" = "GATE-1" ]; then
   cat "$BD_STUB_GATE"
 elif [ "$1" = "show" ] && [ "$2" = "GATE-2" ]; then
@@ -734,37 +739,180 @@ def _(state):
     assert got == "DENY" and "ledger" in why, f"{got}: {why[:200]}"
 
 
+NOT_FOUND = "could not be looked up"
+WHERE_TO_RUN = "working folder"
+
+
 @case("36. the gate cannot be looked up from this folder -> denied, never passed unchecked (2026-12-28)")
 def _(state):
     other_family_verdict(state)
-    got, why = resolve(state, "require-other", BD_STUB_NO_BOARD="1")
-    assert got == "DENY", f"got {got}: {why[:200]}"
-    assert "could not be looked up" in why and os.path.basename(state) in why, why[:300]
-    assert "GATE-1" in why, why[:300]
+    for command in ("bd gate resolve GATE-1",
+                    'bd gate resolve "GATE-1"',
+                    "bd gate resolve 'GATE-1' --reason ok",
+                    "bd close GATE-1",
+                    'bd close "GATE-1"',
+                    "cd /somewhere/else && bd gate resolve GATE-1 --reason ok"):
+        got, why = resolve(state, "require-other", command=command, BD_STUB_NO_BOARD="1")
+        assert got == "DENY", f"{command}: {got}: {why[:200]}"
+        assert NOT_FOUND in why and "GATE-1" in why, f"{command}: {why[:300]}"
+        assert os.path.basename(state) in why and WHERE_TO_RUN in why, f"{command}: {why[:400]}"
     assert ledger_text(state) == "", "a denial records nothing"
-    got, why = run(bash("bd close GATE-1"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
-    assert got == "DENY" and "could not be looked up" in why, f"close: {got}: {why[:200]}"
-    # The same from a command that changes folder first: the hook does not read the command's folder.
-    got, why = run(bash("cd /somewhere/else && bd gate resolve GATE-1 --reason ok"), state,
-                   extra_env={"BD_STUB_NO_BOARD": "1"})
-    assert got == "DENY" and "could not be looked up" in why, f"cd first: {got}: {why[:200]}"
 
 
-@case("37. the board answers: a gate that is not an AC gate resolves, and an ordinary card closes, as before")
+@case("37. the board is in another folder, and the command changes to it: still denied, the hook does not follow it")
+def _(state):
+    other_family_verdict(state)
+    board = os.path.join(state, "board-folder")
+    os.makedirs(board)
+    got, why = resolve(state, "require-other", command=f"cd {board} && bd gate resolve GATE-1",
+                       BD_STUB_BOARD_DIR=board)
+    assert got == "DENY" and NOT_FOUND in why, f"{got}: {why[:200]}"
+    # With the session in the board's folder the same gate is found and checked.
+    got, why = resolve(state, "require-other", BD_STUB_BOARD_DIR=state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+
+
+@case("38. the board answers: other gates resolve, cards close, and quoted ids are read like plain ones")
 def _(state):
     got, why = run(bash("bd gate resolve GATE-2 --reason done"), state)
     assert got == "ALLOW", f"got {got}: {why[:200]}"
     got, why = run(bash("bd close CARD-1 --reason done"), state)
     assert got == "ALLOW", f"got {got}: {why[:200]}"
-    # One id is known and one is not (a word of the command that is no id): still as before.
-    got, why = run(bash("bd close CARD-1 UNKNOWN-7"), state)
+    got, why = run(bash('bd close "CARD-1" --reason "all done"'), state)
     assert got == "ALLOW", f"got {got}: {why[:200]}"
+    # A quoted AC gate is a gate: closing it directly is denied, as for a plain id.
+    got, why = run(bash('bd close "GATE-1"'), state)
+    assert got == "DENY" and "resolved" in why, f"{got}: {why[:200]}"
+    other_family_verdict(state)
+    got, why = resolve(state, "require-other", command='bd gate resolve "GATE-1" --reason "ok" 2>&1 | tail -1')
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+    assert "gate=GATE-1" in ledger_text(state), ledger_text(state)
 
 
-@case("38. a close command with no id at all is not this hook's business")
+@case("39. every id of the command must be known: one known id does not cover an unknown one")
 def _(state):
-    got, why = run(bash("bd close --help"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+    got, why = run(bash("bd close CARD-1 UNKNOWN-7"), state)
+    assert got == "DENY" and NOT_FOUND in why and "UNKNOWN-7" in why, f"{got}: {why[:200]}"
+    assert "CARD-1" not in why.split("(")[1].split(")")[0], f"the known id is not named as unknown: {why[:200]}"
+    # A second command that names a known id does not cover the first one's unknown gate.
+    got, why = run(bash("bd gate resolve UNKNOWN-7 ; bd show CARD-1"), state)
+    assert got == "DENY" and "UNKNOWN-7" in why, f"{got}: {why[:200]}"
+    # Two invocations in one command: both are read.
+    got, why = run(bash("bd close CARD-1 && bd close GATE-1"), state)
+    assert got == "DENY" and "GATE-1" in why and "resolved" in why, f"{got}: {why[:200]}"
+
+
+@case("40. only the arguments of the bd command are ids: other commands, options and their values are not")
+def _(state):
+    for command in ("bd close --help",
+                    "bd close",
+                    "bd close --reason done",
+                    "bd close -r done 2>/dev/null",
+                    "bd gate resolve --help 2>&1 | grep -E Usage | cut -c1-10 | head -3",
+                    "bd close --help > /tmp/help.txt"):
+        got, why = run(bash(command), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+        assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
+    got, why = run(bash("bd close CARD-1 --reason done 2>&1 | grep -c Closed | head -1"), state)
     assert got == "ALLOW", f"got {got}: {why[:200]}"
+    got, why = run(bash("bd close CARD-1 --session abc123 --reason=fine --suggest-next"), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+
+
+@case("41. an id the hook cannot read, or a board named on the command, is denied")
+def _(state):
+    cannot_read, other_board = "cannot read an id", "names another folder or board"
+    for command, word, reason in (("bd gate resolve $GATE --reason ok", "$GATE", cannot_read),
+                                  ('bd close "$(cat ids.txt)"', "cat", cannot_read),
+                                  ("bd gate resolve GATE-1 -C /other/repo", "-C", other_board),
+                                  ("bd close CARD-1 --db /other/board.db", "--db", other_board),
+                                  ("bd close --global CARD-1", "--global", other_board)):
+        got, why = run(bash(command), state)
+        assert got == "DENY", f"{command}: {got}: {why[:200]}"
+        assert reason in why and word in why, f"{command}: expected '{reason}' naming {word}: {why[:300]}"
+    got, why = run(bash("bd gate resolve --reason ok"), state)
+    assert got == "DENY" and "which gate" in why and WHERE_TO_RUN not in why.split("which gate")[0], f"{got}: {why[:200]}"
+
+
+@case("42. what the hook cannot read with certainty is denied; redirections of every form are not ids")
+def _(state):
+    # An unclosed quote: the words of the command cannot be told apart.
+    for command in ('bd gate resolve "GATE-1', "bd close 'CARD-1 --reason x"):
+        got, why = run(bash(command), state)
+        assert got == "DENY" and "could not read" in why, f"{command}: {got}: {why[:200]}"
+    # The command name in quotes is still the command.
+    got, why = run(bash('"bd" close GATE-1'), state)
+    assert got == "DENY" and "resolved" in why, f"quoted bd, close of a gate: {got}: {why[:200]}"
+    got, why = run(bash("'bd' gate resolve GATE-1"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+    assert got == "DENY" and NOT_FOUND in why, f"quoted bd, no board: {got}: {why[:200]}"
+    # Redirections, also the forms that begin with & or end with |.
+    for command in ("bd close CARD-1 &> /tmp/out.txt", "bd close CARD-1 &>> /tmp/out.txt",
+                    "bd close CARD-1 >| /tmp/out.txt", "bd close CARD-1 2>/dev/null >/tmp/out.txt",
+                    "bd close CARD-1 > /tmp/out.txt 2>&1"):
+        got, why = run(bash(command), state)
+        assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
+    # A word with a backslash is no plain id.
+    got, why = run(bash("bd close CARD\\-1"), state)
+    assert got == "DENY" and "cannot read an id" in why, f"{got}: {why[:200]}"
+    # Words in quoted prose are still not a command (case 9 again, with single quotes).
+    got, why = run(bash("bd remember 'the hook checks bd gate resolve GATE-1 and bd close GATE-1'"), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+
+
+@case("43. a backslash: a continued line is read as one line, and a bd command the reader lost is denied")
+def _(state):
+    lost = "holds a backslash"
+    # A quote character behind a backslash is no quote for the shell, which runs the bd command;
+    # the word reader takes it for one. The reader's count is checked against a plain reading.
+    for command in ("echo \\' ; bd close GATE-1 ; echo \\'",
+                    "echo \\' ; bd gate resolve GATE-1 ; echo \\'",
+                    "bd cl\\ose GATE-1",
+                    "bd close CARD-1 ; echo \\' ; bd close GATE-1 ; echo \\'"):
+        got, why = run(bash(command), state)
+        assert got == "DENY" and lost in why, f"{command}: {got}: {why[:200]}"
+    # A line that ends in a backslash goes on in the next line: one command, read as one.
+    got, why = run(bash("bd gate \\\nresolve GATE-1 \\\n  --reason ok"), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+    assert got == "DENY" and NOT_FOUND in why and "GATE-1" in why, f"continued resolve: {got}: {why[:200]}"
+    got, why = run(bash("bd close \\\n  GATE-1"), state)
+    assert got == "DENY" and "resolved" in why, f"continued close of a gate: {got}: {why[:200]}"
+    got, why = run(bash("bd close \\\n  CARD-1 --reason done"), state)
+    assert got == "ALLOW", f"continued close of a card: {got}: {why[:200]}"
+    got, why = run(bash("bd \\\nclose --force CARD-1"), state)
+    assert got == "DENY" and "--force" in why, f"continued close --force: {got}: {why[:200]}"
+    # A backslash inside quotes, with every bd command read: nothing is lost, nothing denied.
+    got, why = run(bash("printf 'a\\nb' ; bd close CARD-1 --reason \"one\\\\two\""), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+    # Case 9 holds: the words in quoted prose, with no backslash, are no command.
+    got, why = run(bash('bd remember "the hook denies bd gate resolve without review"'), state)
+    assert got == "ALLOW", f"got {got}: {why[:200]}"
+    # The same prose with a backslash in the command is not certain any more: denied, and the
+    # reason says what to do when the words are only text.
+    got, why = run(bash('bd remember "a\\\\b: the hook denies bd gate resolve without review"'), state)
+    assert got == "DENY" and lost in why and "file" in why, f"{got}: {why[:300]}"
+
+
+@case("44. joining lines hides no command, and an option between bd and its command words is denied")
+def _(state):
+    lost, words_first = "holds a backslash", "command words first"
+    # Two backslashes at a line end are one backslash and a real line end; a comment does not
+    # go on in the next line. In both, the shell runs the bd command of the second line.
+    for command in ("echo a\\\\\nbd close GATE-1",
+                    "# a note\\\nbd close GATE-1",
+                    "echo a\\\\\nbd close GATE-1 ; bd close CARD-1",
+                    "echo \\' ; bd --actor x close GATE-1 ; echo \\'",
+                    "bd close CARD-1 ; echo \\' ; bd --actor x gate resolve GATE-1 ; echo \\'"):
+        got, why = run(bash(command), state)
+        assert got == "DENY" and lost in why, f"{command!r}: {got}: {why[:200]}"
+    # An option directly after bd: the hook does not know which options take a value, so it
+    # cannot tell where the command words are.
+    for command in ("bd --actor x close GATE-1", "bd --actor x gate resolve GATE-1",
+                    "bd --db /other/board.db close CARD-1", "bd -q close CARD-1 --reason done"):
+        got, why = run(bash(command), state)
+        assert got == "DENY" and words_first in why, f"{command}: {got}: {why[:200]}"
+    # Other bd commands with an option first, and a pipe that only mentions the word, pass.
+    for command in ("bd --version", "bd -q list --status open", 'bd list | grep -v "\\." | grep close',
+                    "bd --json show CARD-1 | jq .status"):
+        got, why = run(bash(command), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+        assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
 
 
 # Keep this block below the last case: it selects from the cases defined above it.
