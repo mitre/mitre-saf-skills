@@ -257,7 +257,11 @@ whole command in plain form: the command words, plain ids, `--reason "text"`, an
 that take no value. Any other command in which those words appear outside quoted text (a chain,
 a pipe, a redirection, a comment, a variable, a second line, an option it does not know) is
 denied with "run the bd command on its own". The hook does not read shell: it accepts one exact
-form and treats the rest as unknown, as Codex's command rules and sudo's command lists do. The
+form and treats the rest as unknown, as Codex's command rules and sudo's command lists do.
+Words that appear only inside quoted text are not a command, with one exception: when the
+command also holds a quote character behind a backslash, a comment sign outside quoted text, a
+`$(` or a backquote, a here-document, or continued lines that hide the words, the gate cannot be
+certain that the words are only text, and it denies and says to put the text in a file. The
 cost is small: such a command is run again as a plain one. `--force`, `-f` and a close of an
 AC gate are denied under either name of the command.
 

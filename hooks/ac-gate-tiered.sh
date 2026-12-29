@@ -214,7 +214,8 @@ TARGETS="$(printf '%s' "$RAW_COMMAND" | perl -0777 -ne '
     }
   }
   if (grep { $_ =~ $mention } @words) { print "notplain\t-\n"; exit 0 }
-  if ($raw =~ /\\["\x27]|#|\$\(|`|<</) { print "uncertain\t-\n"; exit 0 }
+  # A comment sign counts only outside quoted text: an issue number in a message is text.
+  if ($raw =~ /\\["\x27]|\$\(|`|<</ || grep { /#/ } @words) { print "uncertain\t-\n"; exit 0 }
 ')" || deny "BLOCKED: the gate could not read this command, so it cannot check the bd command in it. Run the bd command on its own, or ask Aaron to resolve or close it."
 [ -z "$TARGETS" ] && exit 0   # no resolve and no close of anything: not this hook's business
 

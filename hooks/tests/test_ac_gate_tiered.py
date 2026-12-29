@@ -58,6 +58,8 @@ BD_STUB = """#!/usr/bin/env bash
 # Stub board. `bd show GATE-1` describes one AC-verify gate; `bd label list CARD-1`
 # returns whatever labels the case asked for; everything else is quiet.
 # BD_STUB_NO_BOARD: as in a folder with no board, every lookup fails and prints nothing.
+# BD_STUB_LOG: every call is written to that file.
+if [ -n "${BD_STUB_LOG:-}" ]; then echo "$*" >> "$BD_STUB_LOG"; fi
 if [ -n "${BD_STUB_NO_BOARD:-}" ]; then
   echo "Error: no beads database found" >&2
   exit 1
@@ -768,6 +770,8 @@ def _(state):
         assert got == "DENY", f"{command}: {got}: {why[:200]}"
         assert NOT_FOUND in why and "GATE-1" in why, f"{command}: {why[:300]}"
         assert os.path.basename(state) in why and WHERE_TO_RUN in why, f"{command}: {why[:400]}"
+    got, why = resolve(state, "require-other", command="bd close GATE-1 CARD-1 -r done", BD_STUB_NO_BOARD="1")
+    assert "(GATE-1 CARD-1)" in why, f"every id of the command is named: {why[:300]}"
     assert ledger_text(state) == "", "a denial records nothing"
 
 
@@ -778,11 +782,15 @@ def _(state):
                     'bd close CARD-1 --reason "all done" --suggest-next',
                     "bd close CARD-1 --reason='all done'",
                     "bd done CARD-1",
-                    "bd close CARD-1 UNKNOWN-7"):
+                    "bd close CARD-1 UNKNOWN-7",
+                    "bd close UNKNOWN-7 CARD-1",
+                    "bd close CARD-1 --reason=done",
+                    "bd close CARD-1 -r done --claim-next"):
         got, why = run(bash(command), state)
         assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
     # An AC gate is still a gate under every name of the command: closing it directly is denied.
-    for command in ("bd close GATE-1", "bd done GATE-1", "bd close CARD-1 GATE-1"):
+    for command in ("bd close GATE-1", "bd done GATE-1", "bd close CARD-1 GATE-1",
+                    "bd close GATE-1 CARD-1", "bd close UNKNOWN-7 GATE-1"):
         got, why = run(bash(command), state)
         assert got == "DENY" and "resolved" in why, f"{command}: {got}: {why[:200]}"
     # A gate that is found is checked: with no review on record it is denied for that reason,
@@ -875,7 +883,9 @@ def _(state):
                     "bd remember 'the hook checks bd gate resolve GATE-1 and bd close GATE-1'",
                     'git commit -m "fix: bd close is denied without a review"',
                     "printf '%s\\n' 'bd gate resolve GATE-1'",
-                    'echo "bd done CARD-1" > /tmp/note.txt'):
+                    'echo "bd done CARD-1" > /tmp/note.txt',
+                    "git commit -m 'Fix #42: document bd close'",
+                    'git commit -m "Fix #42: bd gate resolve is checked"'):
         got, why = run(bash(command), state, extra_env={"BD_STUB_NO_BOARD": "1"})
         assert got == "ALLOW", f"{command!r}: {got}: {why[:200]}"
     # A quote character behind a backslash, a comment, a substitution or a here-document can
@@ -909,8 +919,10 @@ def _(state):
                     "bd show CARD-1 | grep -c open", "bd ready", "bd gate list",
                     'bd update CARD-1 --append-notes "$(cat /tmp/note.md)"',
                     "bd --json show CARD-1 | jq .status", "git status --short"):
-        got, why = run(bash(command), state, extra_env={"BD_STUB_NO_BOARD": "1"})
+        log = os.path.join(state, "bd-calls.log")
+        got, why = run(bash(command), state, extra_env={"BD_STUB_NO_BOARD": "1", "BD_STUB_LOG": log})
         assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
+        assert not os.path.exists(log), f"{command}: the board was asked: {open(log).read()}"
 
 
 @case("44. the reader itself fails -> denied: a command that was not read is never passed")
