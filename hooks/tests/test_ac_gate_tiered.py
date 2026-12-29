@@ -913,6 +913,18 @@ def _(state):
         assert got == "ALLOW", f"{command}: {got}: {why[:200]}"
 
 
+@case("44. the reader itself fails -> denied: a command that was not read is never passed")
+def _(state):
+    bindir = os.path.join(state, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    with open(os.path.join(bindir, "perl"), "w") as fh:
+        fh.write("#!/usr/bin/env bash\nexit 3\n")
+    os.chmod(os.path.join(bindir, "perl"), 0o755)
+    for command in ("bd gate resolve GATE-1", "git status --short"):
+        got, why = run(bash(command), state)
+        assert got == "DENY" and "could not read this command" in why, f"{command}: {got}: {why[:200]}"
+
+
 # Keep this block below the last case: it selects from the cases defined above it.
 # With arguments, run only the cases whose number is named: `test_ac_gate_tiered.py 11 27`.
 WANTED = {arg.rstrip(".") for arg in sys.argv[1:]}
