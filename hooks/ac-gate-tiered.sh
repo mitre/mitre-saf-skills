@@ -98,12 +98,6 @@ SESSION="$(printf '%s' "$INPUT" | jq -r '.session_id // "nosession"' 2>/dev/null
 
 [ -z "$RAW_COMMAND" ] && exit 0
 
-# Match only REAL invocations, not the phrase appearing inside a quoted
-# argument. Without this, `bd remember "... denies bd gate resolve ..."`
-# self-blocks (observed 2026-08-09). A genuine command sits outside quotes.
-# A line that ends in a backslash goes on in the next line, so the two are joined first.
-COMMAND="$(printf '%s' "$RAW_COMMAND" | perl -0777 -pe "s/\\\\\\n//g; s/'[^'\\n]*'//g; s/\"[^\"\\n]*\"//g")"
-
 POLICY="${AC_REVIEW_POLICY:-prefer-other}"
 MAKER="${AC_MAKER_FAMILY:-}"
 # As in ac_review_run.py: with no setting, a session inside Claude Code has an anthropic maker.
@@ -145,138 +139,117 @@ deny() {
   exit 0
 }
 
-# --- bd close --force : never automatic --------------------------------------
-if printf '%s' "$COMMAND" | grep -Eq '(^|[[:space:]])bd[[:space:]]+close([[:space:]]|$)' \
-   && printf '%s' "$COMMAND" | grep -Eq '(^|[[:space:]])--force([[:space:]]|$)'; then
-  deny "BLOCKED: 'bd close --force' bypasses an unsatisfied gate. That is Aaron's call, not yours. Report the card as ready and stop."
-fi
-
-# --- the ids that the command resolves or closes ------------------------------
-# Whether the command holds a real invocation is decided on COMMAND (quoted text removed),
-# as before. WHICH ids it names is read from the arguments of each `bd gate resolve` and
-# `bd close` invocation itself, in the raw command: its words up to the next separator
-# (; & | or a line end), with their quotes removed. Options are skipped, and so is the value
-# of an option that takes one; redirections are skipped. A word of another command is never
-# taken for an id. (2026-12-28: every plain word after the command was a candidate, so a
-# quoted id was not seen at all, and the words of a pipe were looked up as ids.)
-# A command that does not hold the letters "bd" has nothing to read.
-case "$RAW_COMMAND" in *bd*) ;; *) exit 0 ;; esac
-
-# One line for each finding: "resolve<TAB>id", "close<TAB>id", "unreadable<TAB>word" (an
-# argument that is no plain id: a variable, a substitution), "elsewhere<TAB>option" (an option
-# that points bd at another folder or board), "noid<TAB>resolve" (a resolve with no id),
-# "optionfirst<TAB>option" (an option between bd and the words close or resolve).
+# --- which command is this? The plain-form rule (2026-12-28, the owner's ruling) -------------
+# This hook does not read shell. Two earlier versions tried to (every plain word as an id, then
+# a word reader), and each review found one more form that was read wrongly. The rule now is
+# the one that Codex's command rules and sudo's command lists use: one exact form is accepted,
+# and everything else is treated as unknown.
 #
-# Backslashes (2026-12-28). A line that ends in a backslash is joined with the next one. The
-# reader knows no other use of a backslash outside quotes, and it is not taught any: when the
-# command holds a backslash, the number of invocations the reader found is checked against a
-# plain reading of the text as it came (quote characters and backslashes removed, nothing
-# joined). When the plain reading shows more, the reader lost one (a quote character behind a
-# backslash is no quote for the shell; two backslashes at a line end join nothing), and the
-# hook denies.
-# An option directly after bd (bd --actor x close ID): the reader does not know which options
-# take a value, so it cannot tell where the command words are. When `close` or `resolve`
-# follows in that invocation, the hook denies and asks for the command words first. A command name hidden on purpose (a variable, a
-# wrapper script) is not read at all: that is for the audit ledger and the review, not for
-# this guard.
+#   The plain form, and nothing but it, is checked:
+#       bd close ID...  |  bd done ID...  |  bd gate resolve ID
+#     followed only by plain ids and these options: --reason / -r with one plain word or one
+#     quoted text (no $, backquote or backslash in double quotes), --suggest-next,
+#     --claim-next, --continue, --no-auto, --json, --quiet / -q, --help / -h.
+#     It is the whole command: no chain, pipe, redirection, variable, comment or second line.
+#     So bd runs in the session's folder, the folder this hook looks the ids up from.
+#   Any other command in which the words appear outside quoted text (bd, and anywhere after
+#     it: close, done or resolve) is denied: "run it on its own". No separator is read, so
+#     another command that only uses one of the words (bd show X | grep done) is denied too;
+#     that is the cost of not reading shell, and such a command is run without the word.
+#   When the words appear only inside quoted text, the command is not this hook's business
+#     (`bd remember "... denies bd gate resolve ..."` self-blocked on 2026-08-09) -- unless the
+#     command holds something that can make quoted-looking text run or shift where a quote
+#     ends: a quote character behind a backslash, a #, a $( or a backquote, a here-document.
+#     Then the hook does not work out which it is: it denies.
+#   A quoted text with no blank in it is a word like any other ("bd" close is bd close).
+#   A line that ends in a backslash is read both ways, joined with the next one and not.
+# Not read at all: a command name hidden on purpose (a variable, a wrapper script, sh -c).
+# That is for the audit ledger and the review, not for this guard.
+#
+# One line for each finding: "resolve<TAB>id", "close<TAB>id", "noid<TAB>resolve",
+# "force<TAB>-", "notplain<TAB>-", "uncertain<TAB>-". No line: not this hook's business.
 TARGETS="$(printf '%s' "$RAW_COMMAND" | perl -0777 -ne '
-  my $plain = $_;
-  s/\\\n//g;
-  s/\n/ ; /g;
-  s/[0-9]*[<>]&[0-9-]+//g;        # 2>&1 and the like: a redirection, not an argument
-  s/&>>?/ > /g; s/>\|/ > /g;       # &> file, &>> file and >| file: redirections too
-  my @w;
-  while (/\G\s*((?:"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|[^\s"\x27;&|]+)+|[;&|]+)/gc) { push @w, $1 }
-  # Not every character was read (an unclosed quote): the words cannot be told apart, so
-  # the hook denies. Status 3 reaches the "could not read" denial below.
-  /\G\s*/gc; exit 3 if (pos($_) // 0) < length($_);
-  my %takes_value = map { $_ => 1 } qw(-r --reason --reason-file --session --if-revision
-    --actor --dolt-auto-commit --mem-profile -C --directory --db --database);
-  my %elsewhere = map { $_ => 1 } qw(-C --directory --db --database --global);
-  my $unquote = sub { my $t = shift; $t =~ s/"((?:[^"\\]|\\.)*)"|\x27([^\x27]*)\x27/defined $1 ? $1 : $2/ge; $t };
-  my $found = 0;
-  for (my $i = 0; $i < @w; $i++) {
-    # Compared without their quotes: "bd" close is the same command as bd close. A quoted
-    # sentence is one word, so the words inside it are never taken for a command.
-    next unless $unquote->($w[$i]) eq "bd";
-    my ($mode, $j);
-    my ($next, $after) = map { $unquote->($w[$_] // "") } ($i + 1, $i + 2);
-    if ($next =~ /^-/) {
-      for (my $k = $i + 1; $k < @w && $w[$k] !~ /^[;&|]+$/; $k++) {
-        my $t = $unquote->($w[$k]);
-        if ($t eq "close" || $t eq "resolve") { print "optionfirst\t$next\n"; $found++; last }
-      }
-      next;
+  my $raw = $_;
+  # A line that ends in a backslash: the shell joins it with the next one, with nothing
+  # between. Both readings are looked at, joined with nothing and joined with a blank, so
+  # that a line end the shell does not join (two backslashes, a comment) hides nothing.
+  my @readings = map { my $glue = $_; (my $j = $raw) =~ s/\\\n/$glue/g; $j } ("", " ");
+  # The words, anywhere in the text and whatever stands between them: bd, and later close,
+  # done or resolve. No separator is read; a chain or a pipe between them still counts.
+  my $mention = qr/\bbd\b.*\b(?:close|done|resolve)\b/s;
+  my @plain = map { (my $p = $_) =~ s/["\x27\\]//g; $p } @readings;
+  # Continued lines of both kinds in one command (one the shell joins, one it does not) fit
+  # neither reading. When the command has such line ends and the letters of the words are
+  # there once every line is joined, the hook does not work out which line ends count.
+  if ($raw =~ /\\\n/ && $plain[0] =~ /bd.*(?:close|done|resolve)/s && !grep { $_ =~ $mention } @plain) { print "uncertain\t-\n"; exit 0 }
+  exit 0 unless grep { $_ =~ $mention } @plain;           # the words are nowhere in it
+
+  # Quoted text with a blank in it is text; without one it is a word, kept without its quotes.
+  my @words = map { (my $w = $_) =~ s/"([^"]*)"|\x27([^\x27]*)\x27/my $q = defined $1 ? $1 : $2; $q =~ m{\s} ? "" : $q/ge; $w =~ s/\\//g; $w } @readings;
+
+  # bd close --force (also -f, also bd done): never automatic, whatever else the command holds.
+  if (grep { /\bbd\b.*\b(?:close|done)\b/s
+             && /(?:^|\s)(?:--force(?:=\S*)?|-[A-Za-z]*f[A-Za-z]*)(?=\s|$)/ } @words) { print "force\t-\n"; exit 0 }
+
+  (my $t = $raw) =~ s/^\s+|\s+$//g;
+  my $id  = qr/[A-Za-z0-9][A-Za-z0-9._-]*/;
+  my $val = qr/"[^"\\\$`]*"|\x27[^\x27]*\x27|[A-Za-z0-9][A-Za-z0-9._,:+-]*/;
+  my $end = qr/(?=[ \t]|\z)/;
+  if ($t =~ /\Abd[ \t]+(close|done|gate[ \t]+resolve)$end/gc) {
+    my $mode = $1 =~ /resolve/ ? "resolve" : "close";
+    my (@ids, $help);
+    while (1) {
+      if    ($t =~ /\G[ \t]+(?:--reason|-r)[ \t]+$val$end/gc) { }
+      elsif ($t =~ /\G[ \t]+--reason=$val$end/gc) { }
+      elsif ($t =~ /\G[ \t]+(?:--help|-h)$end/gc) { $help = 1 }
+      elsif ($t =~ /\G[ \t]+(?:--suggest-next|--claim-next|--continue|--no-auto|--json|--quiet|-q)$end/gc) { }
+      elsif ($t =~ /\G[ \t]+($id)$end/gc) { push @ids, $1 }
+      else { last }
     }
-    if ($next eq "gate" && $after eq "resolve") { ($mode, $j) = ("resolve", $i + 3) }
-    elsif ($next eq "close") { ($mode, $j) = ("close", $i + 2) }
-    else { next }
-    $found++;
-    my ($ids, $help) = (0, 0);
-    for (; $j < @w; $j++) {
-      my $raw = $w[$j];
-      last if $raw =~ /^[;&|]+$/;
-      if ($raw =~ /^[0-9]*(?:>>?|<)(.*)$/) { $j++ if $1 eq ""; next }      # a redirection
-      my $word = $unquote->($raw);
-      if ($raw =~ /^-/) {
-        (my $name = $word) =~ s/=.*//s;
-        $help = 1 if $name eq "--help" || $name eq "-h";             # asks for the help text only
-        print "elsewhere\t$name\n" if $elsewhere{$name};
-        $j++ if $takes_value{$word};                                       # its value follows
-        next;
-      }
-      if ($word =~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) { print "$mode\t$word\n"; $ids++ }
-      else { $word =~ s/\s+/ /g; print "unreadable\t$word\n"; $ids++ }
+    if (pos($t) == length($t) && !($mode eq "resolve" && @ids > 1)) {
+      exit 0 if $help;                                     # asks for the help text only
+      print "noid\tresolve\n" if $mode eq "resolve" && !@ids;
+      print "$mode\t$_\n" for @ids;
+      exit 0;
     }
-    print "noid\t$mode\n" if $mode eq "resolve" && !$ids && !$help;
   }
-  if ($plain =~ /\\/) {
-    $plain =~ s/["\x27\\]//g;
-    my $shown = () = $plain =~ /\bbd\b[^;&|\n]*?\s(?:close|gate\s[^;&|\n]*?\bresolve)\b/g;
-    exit 4 if $shown > $found;
-  }
-')"
-case $? in
-  0) ;;
-  4) deny "BLOCKED: this command holds a backslash, and a plain reading of it shows a 'bd close' or 'bd gate resolve' that the gate could not read as a command, so it cannot check it. Write the bd command plainly, without a backslash. If the words are only text (a note, a message), put that text in a file and pass the file." ;;
-  *) deny "BLOCKED: the gate could not read this command with certainty (an unclosed quote, or a form it does not know), so it cannot check the bd command in it. Write the command plainly, or ask Aaron to resolve or close it." ;;
-esac
+  if (grep { $_ =~ $mention } @words) { print "notplain\t-\n"; exit 0 }
+  if ($raw =~ /\\["\x27]|#|\$\(|`|<</) { print "uncertain\t-\n"; exit 0 }
+')" || deny "BLOCKED: the gate could not read this command, so it cannot check the bd command in it. Run the bd command on its own, or ask Aaron to resolve or close it."
 [ -z "$TARGETS" ] && exit 0   # no resolve and no close of anything: not this hook's business
 
-WORD="$(printf '%s\n' "$TARGETS" | awk -F'\t' '$1 == "optionfirst" {print $2; exit}')"
-if [ -n "$WORD" ]; then
-  deny "DENIED: this bd command has an option (${WORD}) between 'bd' and its command words, so the gate cannot tell with certainty what it resolves or closes. Write the command words first ('bd close ID ...', 'bd gate resolve ID ...') and the options after them."
-fi
-WORD="$(printf '%s\n' "$TARGETS" | awk -F'\t' '$1 == "unreadable" {print $2; exit}')"
-if [ -n "$WORD" ]; then
-  deny "DENIED: the gate cannot read an id of this bd command (${WORD}): an id given through a variable or a substitution cannot be looked up before the command runs. Write the id itself."
-fi
-WORD="$(printf '%s\n' "$TARGETS" | awk -F'\t' '$1 == "elsewhere" {print $2; exit}')"
-if [ -n "$WORD" ]; then
-  deny "DENIED: this bd command names another folder or board (${WORD}), and the gate looks ids up from the session's folder only. Run it from the folder of the board, without ${WORD}."
-fi
-if printf '%s\n' "$TARGETS" | grep -q '^noid'; then
-  deny "BLOCKED: could not determine which gate 'bd gate resolve' targets, so it cannot be checked against the AC-verify guard. Name the gate's id right after the command."
-fi
+case "$TARGETS" in
+  force*) deny "BLOCKED: 'bd close --force' (also -f, also 'bd done') bypasses an unsatisfied gate. That is Aaron's call, not yours. Report the card as ready and stop." ;;
+  notplain*) deny "DENIED: a 'bd close', 'bd done' or 'bd gate resolve' is checked only when it is the whole command in plain form: the command words, then the ids, then --reason \"text\". This command has more than that (a chain, a pipe, a redirection, a comment, a variable, a quoted id, a second line, or an option the gate does not know), so the gate cannot be certain what it closes. Run the bd command on its own, with the folder of the board as the session's working folder (now: $(pwd)). If this is another command that only uses one of these words, run it without that word." ;;
+  uncertain*) deny "DENIED: the words of a 'bd close', 'bd done' or 'bd gate resolve' appear inside the text of this command, and the command holds a quote character behind a backslash, a #, a \$( or a backquote, a here-document, or lines that end in a backslash, so the gate cannot be certain that they are only text. Put the text in a file and pass the file." ;;
+  noid*) deny "BLOCKED: could not determine which gate 'bd gate resolve' targets, so it cannot be checked against the AC-verify guard. Name the gate's id right after the command." ;;
+esac
 
-# Every id must be known to the board of the session's folder. "Nothing found" is never read
-# as "not a review gate", and one known id does not cover an unknown one.
-UNKNOWN=""
+# The board of the session's folder must answer for at least one id of the command: "nothing
+# found" is never read as "not a review gate". An id the board does not know beside one it
+# knows is left to bd, which runs in this same folder and refuses it.
+KNOWN=" "
 while IFS="$(printf '\t')" read -r MODE ID; do
   [ -z "$ID" ] && continue
   DETAIL="$(bd show "$ID" 2>/dev/null)"
-  if [ -z "$DETAIL" ]; then UNKNOWN="${UNKNOWN:+$UNKNOWN }$ID"; fi
+  if [ -n "$DETAIL" ]; then KNOWN="${KNOWN}${ID} "; fi
 done <<EOF_TARGETS
 $TARGETS
 EOF_TARGETS
-if [ -n "$UNKNOWN" ]; then
-  deny "DENIED: the ids in this bd command (${UNKNOWN}) could not be looked up on a board from the session's folder ($(pwd)), so the gate cannot check it. This hook does not follow a change of folder inside the command: make the folder of the board the session's working folder (a 'cd' on its own, before the command) and run it again."
+if [ "$KNOWN" = " " ]; then
+  IDS="$(printf '%s\n' "$TARGETS" | cut -f2 | tr '\n' ' ' | sed 's/ $//')"
+  deny "DENIED: the ids in this bd command (${IDS}) could not be looked up on a board from the session's folder ($(pwd)), so the gate cannot check it. Make the folder of the board the session's working folder (a 'cd' on its own, before the command) and run it again."
 fi
 
 while IFS="$(printf '\t')" read -r MODE ID; do
   [ -z "$ID" ] && continue
   DETAIL="$(bd show "$ID" 2>/dev/null)"
-  [ -z "$DETAIL" ] && continue
+  if [ -z "$DETAIL" ]; then
+    # The first answer for this id decided that the command may be looked at; an id that
+    # answered then and not now is not skipped.
+    case "$KNOWN" in *" $ID "*) deny "DENIED: ${ID} was found on the board and could not be read a second time, so it cannot be checked. Run the command again; ask Aaron if this persists." ;; esac
+    continue
+  fi
 
   printf '%s' "$DETAIL" | grep -Eq 'Type:[[:space:]]*gate' || continue
   printf '%s' "$DETAIL" | grep -Eqi 'AC verification required|project-ac-verify' || continue

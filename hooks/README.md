@@ -249,12 +249,17 @@ counts), spent credit, and anything it cannot positively verify. `bd close --for
 always denied, and closing a gate directly is denied because resolution is where the
 checks live.
 
-The gate must be able to look up every id that the command resolves or closes on the board of
-the session's folder, and when it cannot (a folder with no board, a command that changes folder
-inside itself, an id given through a variable, a command it cannot read with certainty) it
-denies and says how to run the command, so that "nothing found" is never read as "not a review
-gate" (2026-12-28). It reads only the arguments of the `bd gate resolve` and `bd close` commands
-themselves: the words of a pipe, options, option values and redirections are not ids.
+The gate must be able to look up the ids that the command resolves or closes on the board of
+the session's folder, and when the board answers for none of them it denies and says to run the
+command from the folder of the board, so that "nothing found" is never read as "not a review
+gate" (2026-12-28). It checks a `bd close`, `bd done` or `bd gate resolve` only when that is the
+whole command in plain form: the command words, plain ids, `--reason "text"`, and a few options
+that take no value. Any other command in which those words appear outside quoted text (a chain,
+a pipe, a redirection, a comment, a variable, a second line, an option it does not know) is
+denied with "run the bd command on its own". The hook does not read shell: it accepts one exact
+form and treats the rest as unknown, as Codex's command rules and sudo's command lists do. The
+cost is small: such a command is run again as a plain one. `--force`, `-f` and a close of an
+AC gate are denied under either name of the command.
 
 **Which reviewer counts** is the review policy (design: `docs/cross-family-ac-review-design.md`,
 "Revision of 2026-12-27"):
